@@ -63,6 +63,7 @@ def command_coverage(args, out: Output) -> int:
         telegram_count = int(payload["result"])
     except Exception as error:
         raise CliError("Telegram member count is unavailable") from error
+    store.record_member_coverage_snapshot(telegram_count)
     registry = store.member_coverage()
     result = {"telegram": telegram_count, "registry_active": registry["active"],
               "difference": max(0, telegram_count - registry["active"]), "registry": registry,

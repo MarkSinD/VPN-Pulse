@@ -1,10 +1,14 @@
-/* VPN Pulse — API client for contracts/openapi.yaml (v1.7).
+/* VPN Pulse — API client for contracts/openapi.yaml (v2.3).
    One fetch wrapper: same-origin cookies, Accept-Language, problem+json errors.
    `scenario` is a dev-server affordance (?scenario=…); a real deployment ignores it. */
 window.VPNPulseApi = function (opts) {
   'use strict';
   const base = (opts.base || '/api/v1').replace(/\/$/, '');
-  function ApiError(status, code, message) { this.status = status; this.code = code || 'HTTP_ERROR'; this.message = message || this.code; }
+  function ApiError(status, code, message, details) {
+    this.status = status; this.code = code || 'HTTP_ERROR'; this.message = message || this.code;
+    this.action = details && details.action; this.retryable = details && details.retryable;
+    this.traceId = details && details.trace_id;
+  }
   ApiError.prototype = Object.create(Error.prototype);
 
   function url(path, params) {
@@ -20,13 +24,13 @@ window.VPNPulseApi = function (opts) {
     Object.assign(headers, (options && options.headers) || {});
     let res;
     try {
-      res = await fetch(url(path, params), { method, headers, credentials: 'same-origin', keepalive: !!(options && options.keepalive), body: body === undefined ? undefined : JSON.stringify(body) });
-    } catch (e) { throw new ApiError(0, 'NETWORK', String(e && e.message || e)); }
+      res = await fetch(url(path, params), { method, headers, credentials: 'same-origin', keepalive: !!(options && options.keepalive), signal: options && options.signal, body: body === undefined ? undefined : JSON.stringify(body) });
+    } catch (e) { throw new ApiError(0, e && e.name === 'AbortError' ? 'ABORTED' : 'NETWORK', String(e && e.message || e)); }
     if (res.status === 204) return null;
     let data = null;
     const ct = res.headers.get('content-type') || '';
     if (ct.indexOf('json') !== -1) { try { data = await res.json(); } catch (e) { data = null; } }
-    if (!res.ok) throw new ApiError(res.status, data && data.code, data && data.title);
+    if (!res.ok) throw new ApiError(res.status, data && data.code, data && data.title, data);
     return data;
   }
   return {
@@ -44,17 +48,29 @@ window.VPNPulseApi = function (opts) {
     help: () => call('GET', '/help'),
     ready: () => call('GET', '/health/ready'),
     access: () => call('GET', '/access'),
+    accessServers: () => call('GET', '/access/servers'),
+    checkDeliveryChannel: () => call('POST', '/access/delivery-channel:check'),
     requestAccess: () => call('POST', '/access/requests'),
     issueProfile: (serverId, publicKey, idempotencyKey) => call('POST', '/access/servers/' + encodeURIComponent(serverId) + '/profiles', null, { public_key: publicKey }, { headers: { 'Idempotency-Key': idempotencyKey } }),
     profiles: () => call('GET', '/access/profiles'),
     sendProfile: (profileId, config) => call('POST', '/access/profiles/' + encodeURIComponent(profileId) + '/send', null, { config }),
+    confirmProfileDownload: profileId => call('POST', '/access/profiles/' + encodeURIComponent(profileId) + '/download-confirmation'),
+    recoverProfile: (profileId, idempotencyKey) => call('POST', '/access/profiles/' + encodeURIComponent(profileId) + '/recover', null, undefined, { headers: { 'Idempotency-Key': idempotencyKey } }),
     revokeProfile: (profileId, idempotencyKey) => call('DELETE', '/access/profiles/' + encodeURIComponent(profileId), null, undefined, { headers: { 'Idempotency-Key': idempotencyKey } }),
     // admin
     adminServer: id => call('GET', '/admin/servers/' + encodeURIComponent(id)),
     adminProbes: () => call('GET', '/admin/probes'),
     adminOverview: () => call('GET', '/admin/overview'),
-    adminMembers: () => call('GET', '/admin/members'),
+    adminDashboardSummary: () => call('GET', '/admin/dashboard/summary'),
+    adminMembers: (params, signal) => call('GET', '/admin/members', params, undefined, { signal }),
+    adminMember: id => call('GET', '/admin/members/' + encodeURIComponent(id)),
+    adminMemberUsage: (id, range) => call('GET', '/admin/members/' + encodeURIComponent(id) + '/usage', { range }),
+    adminPeers: (params, signal) => call('GET', '/admin/peers', params, undefined, { signal }),
+    adminPeer: id => call('GET', '/admin/peers/' + encodeURIComponent(id)),
+    assignPeer: (id, memberId, role) => call('POST', '/admin/peers/' + encodeURIComponent(id) + '/assignment', null, { member_id: memberId, role: role || 'legacy' }),
+    unassignPeer: id => call('DELETE', '/admin/peers/' + encodeURIComponent(id) + '/assignment'),
     grantAccess: (memberId, serverId, reason, validUntil) => call('POST', '/admin/members/' + encodeURIComponent(memberId) + '/grants', null, { server_id: serverId, reason, valid_until: validUntil || null }),
+    denyAccessRequest: requestId => call('DELETE', '/admin/access-requests/' + encodeURIComponent(requestId)),
     setGrantState: (grantId, state) => call('PATCH', '/admin/grants/' + encodeURIComponent(grantId), null, { state }),
     createEnrollment: (kind, capabilities) => call('POST', '/admin/probe-enrollments', null, { kind, capabilities }),
     revokeProbe: id => call('POST', '/admin/probes/' + encodeURIComponent(id) + '/revoke'),

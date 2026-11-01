@@ -137,6 +137,16 @@
           "type": "boolean",
           "default": false
         },
+        "admin_directory_engine": {
+          "type": "string",
+          "enum": ["python_v1", "shadow", "sql_v2"],
+          "default": "sql_v2",
+          "description": "owner directory query engine; python_v1 is a one-release rollback path"
+        },
+        "auto_grant_members": {
+          "type": "boolean",
+          "default": false
+        },
         "address_quarantine_hours": {
           "type": "integer",
           "minimum": 1,
@@ -154,6 +164,18 @@
           "minimum": 1,
           "maximum": 50,
           "default": 10
+        },
+        "orphan_profile_ttl_minutes": {
+          "type": "integer",
+          "minimum": 5,
+          "maximum": 1440,
+          "default": 30
+        },
+        "pool_low_free_addresses": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 1000,
+          "default": 3
         }
       },
       "description": "self-service access switches; optional and fail-closed when absent"
@@ -238,6 +260,46 @@
               }
             },
             "description": "per-server self-service circuit breakers; omitted means disabled"
+          },
+          "public_name": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "ru",
+              "en"
+            ],
+            "properties": {
+              "ru": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 80
+              },
+              "en": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 80
+              }
+            }
+          },
+          "purpose": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "ru",
+              "en"
+            ],
+            "properties": {
+              "ru": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 80
+              },
+              "en": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 80
+              }
+            }
           }
         }
       },

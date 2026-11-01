@@ -9,6 +9,7 @@ import argparse
 import logging
 import signal
 import json
+import time
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -49,7 +50,7 @@ def command_bot(args: argparse.Namespace, out: Output) -> int:
         raise CliError(f"telegram token file {token_file}: {status} (vpn-pulse doctor telegram)")
     token = token_file.read_text(encoding="utf-8").strip()
     out.secret(token)
-    membership_handler = maintenance = None
+    membership_handler = contact_handler = maintenance = None
     if (config.get("access") or {}).get("member_registry_enabled") is True:
         identity_key_file = config_path.parent / "secrets" / "member-identity.key"
         if not identity_key_file.exists():
@@ -68,10 +69,22 @@ def command_bot(args: argparse.Namespace, out: Output) -> int:
             status = member.get("status")
             state = "active" if status in {"member", "administrator", "creator"} or (status == "restricted" and member.get("is_member")) else "banned" if status == "kicked" else "left" if status in {"left", "restricted"} else "unknown"
             display_name = " ".join(str(user.get(k, "")).strip() for k in ("first_name", "last_name")).strip() or None
-            store.record_membership(Identity(int(user["id"]), "member", display_name=display_name,
-                                              username=user.get("username")), state, source="chat_member",
-                                    external_event_id=f"telegram:{update['update_id']}",
-                                    now=datetime.fromtimestamp(int(event.get("date", 0)), UTC) if event.get("date") else None)
+            observed_at = datetime.fromtimestamp(int(event.get("date", 0)), UTC) if event.get("date") else None
+            member_id = store.record_membership(Identity(int(user["id"]), "member", display_name=display_name,
+                                                         username=user.get("username")), state, source="chat_member",
+                                                external_event_id=f"telegram:{update['update_id']}", now=observed_at)
+            if state == "active":
+                store.grant_membership_access(member_id, now=observed_at)
+
+        def contact_handler(message: dict) -> None:
+            user = message.get("from") or message.get("chat") or {}
+            if not isinstance(user.get("id"), int):
+                return
+            display_name = " ".join(str(user.get(k, "")).strip() for k in ("first_name", "last_name")).strip() or None
+            store.record_bot_contact(
+                Identity(int(user["id"]), "member", display_name=display_name, username=user.get("username")),
+                state="ready", source="write_access" if message.get("write_access_allowed") else "bot_start",
+            )
 
         if (config.get("access") or {}).get("issuance_enabled") is True:
             deployment_file = config_path.parent / "secrets" / "access-deployment.json"
@@ -79,9 +92,21 @@ def command_bot(args: argparse.Namespace, out: Output) -> int:
                 raise CliError(f"access deployment {deployment_file}: missing")
             deployment = json.loads(deployment_file.read_text(encoding="utf-8"))
             service = ProfileService(store, config, deployment, SshProvisioner(deployment))
-            maintenance = lambda: service.process_lifecycle_jobs()
+            last_maintenance = 0.0
+            def maintenance() -> None:
+                nonlocal last_maintenance
+                current = time.monotonic()
+                if current - last_maintenance < 300:
+                    return
+                last_maintenance = current
+                service.process_lifecycle_jobs()
+                service.reconcile_all()
+                service.cleanup_orphan_profiles()
     bot = TelegramBot(token, app_url, default_language=(config.get("app") or {}).get("default_language", "ru"),
-                      membership_handler=membership_handler, maintenance=maintenance)
+                      membership_handler=membership_handler, contact_handler=contact_handler,
+                      maintenance=maintenance,
+                      coverage_chat_id=group_id if (config.get("access") or {}).get("member_registry_enabled") is True else None,
+                      coverage_handler=store.record_member_coverage_snapshot if (config.get("access") or {}).get("member_registry_enabled") is True else None)
     if args.once:
         out.line(f"replies: {bot.poll_once()}")
         return 0

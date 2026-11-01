@@ -29,6 +29,7 @@ RestrictSUIDSGID=yes
 LockPersonality=yes
 RestrictRealtime=yes
 ReadOnlyPaths=/etc/vpn-pulse
+ReadWritePaths=/var/lib/vpn-pulse
 
 [Install]
 WantedBy=multi-user.target

@@ -167,6 +167,7 @@ class HelpResponse(Strict):
     step_keys: list[str] = Field(min_length=4, max_length=4)
     contact_available: bool
     contact_url: str | None = None
+    bot_url: str | None = None
 
 
 class ProbeSummary(Strict):
@@ -229,9 +230,29 @@ class AccessGrant(Strict):
     reason: str = Field(max_length=240)
 
 
+class BotContact(Strict):
+    state: Literal["unknown", "ready", "blocked"]
+    source: Literal["unknown", "bot_start", "write_access", "delivery_success", "delivery_failure", "admin_import"]
+    checked_at: datetime | None = None
+
+
 class MemberAccess(Strict):
     grants: list[AccessGrant]
     request: AccessRequest | None = None
+    bot_contact: BotContact
+
+
+class AccessServer(Strict):
+    id: str
+    name: str
+    country_code: str = Field(min_length=2, max_length=2)
+    purpose: str | None = Field(default=None, max_length=160)
+    recommended: bool
+    availability: Literal["available", "low", "exhausted", "maintenance", "disabled"]
+
+
+class AccessServers(Strict):
+    items: list[AccessServer]
 
 
 class ProfileDelivery(Strict):
@@ -251,6 +272,7 @@ class ProfileIssueResponse(Strict):
     operation_state: str
     replayed: bool
     delivery: ProfileDelivery | None = None
+    recoverability: Literal["client_memory", "regenerate_required"]
 
 
 class ProfileSummary(Strict):
@@ -260,6 +282,10 @@ class ProfileSummary(Strict):
     state: str
     created_at: datetime
     first_handshake_at: datetime | None = None
+    delivery_state: Literal["none", "pending", "succeeded", "failed", "unknown_legacy"]
+    delivery_updated_at: datetime | None = None
+    connection_state: Literal["never", "confirmed"]
+    recovery_action: Literal["none", "connected", "contact_owner", "wait", "check_import", "regenerate"]
 
 
 class ProfileList(Strict):
@@ -280,18 +306,40 @@ class ReconciliationResult(Strict):
     observed: int = Field(ge=0)
     missing_managed: list[str]
     unmanaged: list[str]
+    connected_updated: int = Field(ge=0)
+    inventory: dict | None = None
     ok: bool
 
 
 class MemberSummary(Strict):
     id: str
+    support_id: str = Field(min_length=6, max_length=12)
     display_name: str | None = Field(default=None, max_length=160)
     username: str | None = Field(default=None, max_length=64)
     membership_state: Literal["active", "left", "banned", "unknown"]
     first_seen_at: datetime
     last_seen_at: datetime
+    bot_contact: BotContact
     grants: list[AccessGrant] = Field(default_factory=list)
+    profiles: list[ProfileSummary] = Field(default_factory=list)
     access_request: AccessRequest | None = None
+    present_key_count: int = Field(default=0, ge=0)
+    managed_key_count: int = Field(default=0, ge=0)
+    legacy_key_count: int = Field(default=0, ge=0)
+    server_ids: list[str] = Field(default_factory=list)
+    last_vpn_activity_at: datetime | None = None
+    activity_bucket: Literal["24h", "7d", "30d", "inactive", "never"] = "never"
+    usage_30d_bytes: int | None = Field(default=None, ge=0)
+    usage_observed_days: int = Field(default=0, ge=0, le=30)
+    usage_complete_days: int = Field(default=0, ge=0, le=30)
+    usage_covered_peer_count: int = Field(default=0, ge=0)
+    usage_present_peer_count: int = Field(default=0, ge=0)
+    usage_period_start: str | None = None
+    usage_period_end: str | None = None
+    usage_coverage_state: Literal["collecting", "partial", "complete"] = "collecting"
+    traffic_bucket: Literal["collecting", "partial", "zero", "lt_1gb", "1_10gb", "gt_10gb"] = "collecting"
+    attention_score: int = Field(default=0, ge=0)
+    attention_reasons: list[str] = Field(default_factory=list)
 
 
 class MemberCoverage(Strict):
@@ -300,11 +348,124 @@ class MemberCoverage(Strict):
     left: int = Field(ge=0)
     banned: int = Field(ge=0)
     unknown: int = Field(ge=0)
+    known_total: int = Field(ge=0)
+    known_active: int = Field(ge=0)
+    known_stale: int = Field(ge=0)
+    group_member_count_estimate: int | None = Field(default=None, ge=0)
+    group_count_checked_at: datetime | None = None
 
 
 class AdminMembers(Strict):
     coverage: MemberCoverage
     items: list[MemberSummary]
+    total: int = Field(default=0, ge=0)
+    next_cursor: str | None = None
+    facets: dict[str, int] = Field(default_factory=dict)
+    query_revision: str = ""
+    as_of: datetime | None = None
+
+
+class AdminDashboardSummary(Strict):
+    people_total: int = Field(ge=0)
+    people_active: int = Field(ge=0)
+    pending_requests: int = Field(ge=0)
+    peers_total: int = Field(ge=0)
+    peers_present: int = Field(ge=0)
+    peers_missing: int = Field(ge=0)
+    peers_unlinked: int = Field(ge=0)
+    attention_total: int = Field(ge=0)
+    traffic_30d_bytes: int | None = Field(default=None, ge=0)
+    traffic_state: Literal["ready", "collecting"]
+
+
+class PeerSummary(Strict):
+    id: str
+    server_id: str
+    fingerprint: str
+    allowed_ips: list[str]
+    client_label: str | None = None
+    source: Literal["managed", "legacy"]
+    state: Literal["present", "missing", "revoked"]
+    profile_id: str | None = None
+    first_seen_at: datetime
+    last_seen_at: datetime
+    missing_since: datetime | None = None
+    latest_handshake_at: datetime | None = None
+    member_id: str | None = None
+    assignment_role: Literal["primary", "reserve", "legacy"] | None = None
+    assignment_method: Literal["managed", "manual", "imported"] | None = None
+    member_display_name: str | None = None
+    member_username: str | None = None
+    member_support_id: str | None = None
+    usage_30d_bytes: int | None = Field(default=None, ge=0)
+    usage_observed_days: int = Field(default=0, ge=0, le=30)
+    usage_period_start: str | None = None
+    usage_period_end: str | None = None
+    usage_state: Literal["ready", "collecting"]
+    usage_coverage_state: Literal["collecting", "partial", "complete"] = "collecting"
+    activity_bucket: Literal["24h", "7d", "30d", "inactive", "never"] = "never"
+    traffic_bucket: Literal["collecting", "partial", "zero", "lt_1gb", "1_10gb", "gt_10gb"] = "collecting"
+    attention_score: int = Field(default=0, ge=0)
+    attention_reasons: list[str] = Field(default_factory=list)
+    conflict_flags: list[str] = Field(default_factory=list)
+
+
+class PeerPage(Strict):
+    items: list[PeerSummary]
+    total: int = Field(ge=0)
+    next_cursor: str | None = None
+    facets: dict[str, int] = Field(default_factory=dict)
+    query_revision: str = ""
+    as_of: datetime | None = None
+
+
+class PeerUsageDay(Strict):
+    day: str
+    rx_bytes: int = Field(ge=0)
+    tx_bytes: int = Field(ge=0)
+    samples: int = Field(ge=0)
+    reset_count: int = Field(ge=0)
+
+
+class PeerDetail(PeerSummary):
+    usage: list[PeerUsageDay]
+
+
+class PeerAssignment(Strict):
+    id: str
+    peer_id: str
+    member_id: str
+    role: Literal["primary", "reserve", "legacy"]
+    method: Literal["managed", "manual", "imported"]
+    replayed: bool
+
+
+class UsageDay(Strict):
+    day: str
+    rx_bytes: int = Field(ge=0)
+    tx_bytes: int = Field(ge=0)
+
+
+class MemberUsage(Strict):
+    range_days: int = Field(ge=1, le=90)
+    state: Literal["ready", "collecting"]
+    coverage_state: Literal["collecting", "partial", "complete"] = "collecting"
+    observed_days: int = Field(default=0, ge=0, le=90)
+    complete_days: int = Field(default=0, ge=0, le=90)
+    covered_peer_count: int = Field(default=0, ge=0)
+    present_peer_count: int = Field(default=0, ge=0)
+    period_start: str | None = None
+    period_end: str | None = None
+    items: list[UsageDay]
+    rx_bytes: int | None = Field(default=None, ge=0)
+    tx_bytes: int | None = Field(default=None, ge=0)
+    total_bytes: int | None = Field(default=None, ge=0)
+
+
+class AdminMemberDetail(Strict):
+    member: MemberSummary
+    peers: list[PeerSummary]
+    usage: MemberUsage
 
 
 class ProbeTarget(Strict):

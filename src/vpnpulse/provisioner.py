@@ -42,6 +42,11 @@ def fingerprint(public_key: str) -> str:
     return hashlib.sha256(public_key.encode()).hexdigest()[:12]
 
 
+def peer_id(public_key: str) -> str:
+    """Stable non-secret identifier used outside the forced-command boundary."""
+    return hashlib.sha256(public_key.encode()).hexdigest()
+
+
 def parse_awg_config(text: str) -> list[Peer]:
     peers: list[Peer] = []
     current_key: str | None = None
@@ -248,7 +253,12 @@ def _run_live(config: dict, operation: str, public_key: str, allowed_ip: str | N
                            capture_output=True, timeout=10, check=False)
 
 
-def _live_fingerprints(config: dict[str, Any]) -> list[str] | None:
+def _scoped_peer_id(public_key: str, source_id: str | None = None) -> str:
+    identifier = peer_id(public_key)
+    return hashlib.sha256(f"{source_id}:{identifier}".encode()).hexdigest() if source_id else identifier
+
+
+def _live_peers(config: dict[str, Any], source_id: str | None = None) -> list[dict[str, Any]] | None:
     command = config.get("inspect_command")
     if command is None:
         return None
@@ -260,15 +270,25 @@ def _live_fingerprints(config: dict[str, Any]) -> list[str] | None:
     lines = [line for line in result.stdout.splitlines() if line.strip()]
     if not lines:
         raise ProvisionerError("live inspect returned no interface row")
-    peers: list[str] = []
+    peers: list[dict[str, Any]] = []
     for line in lines[1:]:
         fields = line.split("\t")
-        if not fields or not PUBLIC_KEY.fullmatch(fields[0]):
+        if len(fields) < 7 or not PUBLIC_KEY.fullmatch(fields[0]):
             raise ProvisionerError("live inspect returned invalid peer data")
-        peers.append(fingerprint(fields[0]))
-    if len(peers) != len(set(peers)):
+        try:
+            latest_handshake = int(fields[4])
+            rx_bytes = int(fields[5])
+            tx_bytes = int(fields[6])
+        except ValueError as error:
+            raise ProvisionerError("live inspect returned invalid counters") from error
+        allowed_ips = [] if fields[3] in {"", "(none)"} else [v.strip() for v in fields[3].split(",")]
+        peers.append({"peer_id": _scoped_peer_id(fields[0], source_id), "fingerprint": fingerprint(fields[0]),
+                      "allowed_ips": allowed_ips, "latest_handshake": max(0, latest_handshake),
+                      "rx_bytes": max(0, rx_bytes), "tx_bytes": max(0, tx_bytes)})
+    identifiers = [peer["peer_id"] for peer in peers]
+    if len(identifiers) != len(set(identifiers)):
         raise ProvisionerError("live inspect returned duplicate peers")
-    return sorted(peers)
+    return sorted(peers, key=lambda peer: peer["peer_id"])
 
 
 def _apply(request: dict[str, Any], config: dict[str, Any], config_path: Path,
@@ -360,16 +380,77 @@ def execute(request: dict[str, Any], config: dict[str, Any]) -> dict[str, Any]:
     config_path = Path(config["persistent_config"])
     peers = parse_awg_config(_read_target(config, str(config_path)))
     table_count = None
+    client_metadata: dict[str, dict[str, Any]] = {}
     if config.get("clients_table"):
-        table_count = validate_clients_table(json.loads(_read_target(config, config["clients_table"])))
+        table = json.loads(_read_target(config, config["clients_table"]))
+        table_count = validate_clients_table(table)
+        for item in table:
+            data = item.get("userData") if isinstance(item.get("userData"), dict) else {}
+            client_metadata[peer_id(item["clientId"])] = {
+                "client_label": str(data.get("clientName") or "")[:160] or None,
+                "created_at": str(data.get("creationDate") or "")[:80] or None,
+            }
     operation = request["operation"]
     if operation == "inspect":
-        persistent = sorted(peer.fingerprint for peer in peers)
-        live = _live_fingerprints(config)
-        return {"ok": True, "peer_count": len(peers), "clients_table_count": table_count,
-                "fingerprints": persistent, "live_checked": live is not None,
+        persistent_peers: list[dict[str, Any]] = []
+        all_peers = [(None, None, config, peers, client_metadata)]
+        source_ids: set[str] = set()
+        for index, raw_source in enumerate(config.get("inventory_sources") or []):
+            if not isinstance(raw_source, dict):
+                raise ProvisionerError("inventory source must be an object")
+            source_id = raw_source.get("id") or f"legacy-{index + 1}"
+            if not isinstance(source_id, str) or not re.fullmatch(r"[A-Za-z0-9._-]{1,64}", source_id):
+                raise ProvisionerError("invalid inventory source id")
+            if source_id in source_ids:
+                raise ProvisionerError("duplicate inventory source id")
+            source_ids.add(source_id)
+            source = dict(raw_source)
+            source_path = Path(source["persistent_config"])
+            source_peers = parse_awg_config(_read_target(source, str(source_path)))
+            source_meta: dict[str, dict[str, Any]] = {}
+            if source.get("clients_table"):
+                source_table = json.loads(_read_target(source, source["clients_table"]))
+                validate_clients_table(source_table)
+                for item in source_table:
+                    data = item.get("userData") if isinstance(item.get("userData"), dict) else {}
+                    source_meta[peer_id(item["clientId"])] = {
+                        "client_label": str(data.get("clientName") or "")[:160] or None,
+                        "created_at": str(data.get("creationDate") or "")[:80] or None,
+                    }
+            all_peers.append((source_id, str(source.get("label") or source_id)[:80], source, source_peers, source_meta))
+        live_peers: list[dict[str, Any]] = []
+        live_checked = True
+        for source_id, source_label, source, source_peers, source_meta in all_peers:
+            for peer in source_peers:
+                raw_identifier = peer_id(peer.public_key)
+                metadata = dict(source_meta.get(raw_identifier, {}))
+                if source_label and not metadata.get("client_label"):
+                    metadata["client_label"] = f"{source_label} · {peer.fingerprint[-6:]}"
+                persistent_peers.append({"peer_id": _scoped_peer_id(peer.public_key, source_id),
+                                         "fingerprint": peer.fingerprint,
+                                         "allowed_ips": list(peer.allowed_ips), **metadata})
+            source_live = _live_peers(source, source_id)
+            if source_live is None:
+                live_checked = False
+            else:
+                live_peers.extend(source_live)
+        persistent_peers.sort(key=lambda peer: peer["peer_id"])
+        live_peers.sort(key=lambda peer: peer["peer_id"])
+        identifiers = [peer["peer_id"] for peer in persistent_peers]
+        if len(identifiers) != len(set(identifiers)):
+            raise ProvisionerError("inventory sources returned duplicate peers")
+        persistent = sorted(peer["fingerprint"] for peer in persistent_peers)
+        if not live_checked:
+            live_peers_result = None
+        else:
+            live_peers_result = live_peers
+        live = sorted(peer["fingerprint"] for peer in live_peers_result) if live_peers_result is not None else None
+        return {"ok": True, "peer_count": len(persistent_peers), "clients_table_count": table_count,
+                "fingerprints": persistent, "persistent_peers": persistent_peers,
+                "live_checked": live is not None,
                 "live_peer_count": len(live) if live is not None else None,
                 "live_fingerprints": live,
+                "live_peers": live_peers_result,
                 "persistent_live_match": live == persistent if live is not None else None}
     fp = fingerprint(request["public_key"])
     if request.get("dry_run") is True or config.get("writes_enabled") is not True:

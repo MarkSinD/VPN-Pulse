@@ -476,7 +476,8 @@ class SqliteReadModel:
 
     def help(self, lang: str = "ru") -> dict:
         url = self._contact_url()
-        return {"step_keys": ["help.step1", "help.step2", "help.step3", "help.step4"], "contact_available": url is not None, "contact_url": url}
+        return {"step_keys": ["help.step1", "help.step2", "help.step3", "help.step4"], "contact_available": url is not None, "contact_url": url,
+                "bot_url": (self.config.get("telegram") or {}).get("open_url")}
 
     def admin_server(self, server_id: str, lang: str = "ru") -> dict | None:
         cfg = self._server_config(server_id)

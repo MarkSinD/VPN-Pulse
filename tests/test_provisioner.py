@@ -41,6 +41,60 @@ def test_inspect_compares_persistent_and_live_peers(tmp_path):
     assert result["live_checked"] is True
     assert result["live_peer_count"] == 1
     assert result["persistent_live_match"] is True
+    peer = result["live_peers"][0]
+    assert peer["fingerprint"] == result["live_fingerprints"][0]
+    assert peer["allowed_ips"] == ["fd00::1/128"]
+    assert peer["latest_handshake"] == peer["rx_bytes"] == peer["tx_bytes"] == 0
+    assert len(peer["peer_id"]) == 64 and result["persistent_peers"][0]["peer_id"] == peer["peer_id"]
+
+
+def test_inspect_combines_read_only_inventory_sources_without_changing_primary_write_target(tmp_path):
+    cfg = fixture(tmp_path)
+    primary_live = tmp_path / "primary-live.py"
+    primary_live.write_text(
+        f"print('{KEY1}\\tpublic\\t1\\toff')\n"
+        f"print('{KEY1}\\tpsk\\tendpoint\\tfd00::1/128\\t10\\t20\\t30\\t25')\n",
+        encoding="utf-8",
+    )
+    legacy_config = tmp_path / "legacy.conf"
+    legacy_config.write_text(
+        f"[Interface]\nPrivateKey = legacy-secret\n[Peer]\nPublicKey = {KEY2}\n"
+        f"PresharedKey = {PSK}\nAllowedIPs = fd00::2/128\n",
+        encoding="utf-8",
+    )
+    legacy_live = tmp_path / "legacy-live.py"
+    legacy_live.write_text(
+        f"print('{KEY1}\\tpublic\\t1\\toff')\n"
+        f"print('{KEY2}\\tpsk\\tendpoint\\tfd00::2/128\\t40\\t50\\t60\\t25')\n",
+        encoding="utf-8",
+    )
+    cfg["inspect_command"] = [sys.executable, str(primary_live)]
+    cfg["inventory_sources"] = [{
+        "id": "legacy-awg0",
+        "label": "Legacy AWG 3.0",
+        "persistent_config": str(legacy_config),
+        "inspect_command": [sys.executable, str(legacy_live)],
+    }]
+
+    result = execute({"operation": "inspect"}, cfg)
+
+    assert result["peer_count"] == result["live_peer_count"] == 2
+    assert result["persistent_live_match"] is True
+    assert len({peer["peer_id"] for peer in result["persistent_peers"]}) == 2
+    legacy = next(peer for peer in result["persistent_peers"] if peer.get("client_label"))
+    assert legacy["client_label"].startswith("Legacy AWG 3.0")
+    assert "legacy-secret" not in json.dumps(result)
+    issue = execute({"operation": "issue", "public_key": KEY2, "allowed_ip": "fd00::2/128",
+                     "idempotency_key": "legacy-remains-read-only", "dry_run": True}, cfg)
+    assert issue["would_change"] is True
+
+
+def test_inspect_rejects_duplicate_inventory_source_ids(tmp_path):
+    cfg = fixture(tmp_path)
+    source = {"id": "duplicate", "persistent_config": cfg["persistent_config"]}
+    cfg["inventory_sources"] = [source, source]
+    with pytest.raises(ProvisionerError, match="duplicate inventory source id"):
+        execute({"operation": "inspect"}, cfg)
 
 
 def test_issue_and_revoke_are_dry_run_when_writes_disabled(tmp_path):

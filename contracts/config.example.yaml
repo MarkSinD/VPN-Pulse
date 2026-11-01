@@ -25,9 +25,13 @@ access:
   member_registry_enabled: false
   grants_enabled: false
   issuance_enabled: false
+  admin_directory_engine: sql_v2  # use python_v1 only for a temporary read-only rollback
+  auto_grant_members: false   # true: active Telegram group members may issue on every enabled server
   address_quarantine_hours: 24
+  orphan_profile_ttl_minutes: 30  # revoke only when non-delivery is certain; timeouts require recovery
   leave_grace_hours: 24
   pool_low_percent: 10
+  pool_low_free_addresses: 3
 
 servers:
   - id: primary-vpn
@@ -35,6 +39,12 @@ servers:
     name:
       ru: Основной сервер
       en: Primary server
+    public_name:
+      ru: Нидерланды · Основной
+      en: Netherlands · Primary
+    purpose:
+      ru: Для повседневного использования
+      en: For everyday use
     country_code: NL
     enabled: true
     recommended_priority: 10

@@ -15,6 +15,7 @@ AccessBlock = Literal[
     "grants_disabled",
     "issuance_disabled",
     "server_not_found",
+    "server_disabled",
     "server_issuance_disabled",
     "server_maintenance",
 ]
@@ -39,6 +40,8 @@ def issuance_decision(config: dict[str, Any], server_id: str) -> AccessDecision:
     server = next((item for item in config.get("servers", []) if item.get("id") == server_id), None)
     if server is None:
         return AccessDecision(False, "server_not_found")
+    if server.get("enabled", True) is False:
+        return AccessDecision(False, "server_disabled")
     server_access = server.get("access") or {}
     if server_access.get("maintenance") is True:
         return AccessDecision(False, "server_maintenance")

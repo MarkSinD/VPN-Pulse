@@ -24,6 +24,8 @@ class FakeBotApi:
         if method == "getUpdates":
             offset = body.get("offset", 0)
             result = [u for u in self.updates if u["update_id"] >= offset]
+        elif method == "getChatMemberCount":
+            result = 25
         else:
             result = {"message_id": 1}
 
@@ -92,3 +94,11 @@ def test_chat_member_updates_are_forwarded_without_replying():
     bot = TelegramBot(TOKEN, APP, opener=api, timeout=1, membership_handler=seen.append,
                       maintenance=lambda: maintained.append(True))
     assert bot.poll_once() == 0 and seen == [event] and maintained == [True]
+
+
+def test_group_count_snapshot_is_forwarded_without_member_identity():
+    api = FakeBotApi([]); counts = []
+    bot = TelegramBot(TOKEN, APP, opener=api, timeout=1, coverage_chat_id=-100123,
+                      coverage_handler=counts.append)
+    assert bot.poll_once() == 0 and counts == [25]
+    assert api.calls[-1] == ("getChatMemberCount", {"chat_id": -100123})

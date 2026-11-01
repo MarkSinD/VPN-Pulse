@@ -86,6 +86,7 @@ class StatusOnlyReadModel:
             "step_keys": ["help.step1", "help.step2", "help.step3", "help.step4"],
             "contact_available": self._contact_url is not None,
             "contact_url": self._contact_url,
+            "bot_url": None,
         }
 
     def admin_server(self, server_id: str, lang: str = "ru") -> dict | None:

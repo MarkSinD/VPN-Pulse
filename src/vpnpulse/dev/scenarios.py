@@ -390,7 +390,7 @@ class FixtureReadModel:
 
     def help(self, lang: str = "ru") -> dict:
         return {"step_keys": ["help.step1", "help.step2", "help.step3", "help.step4"],
-                "contact_available": self.contact_url is not None, "contact_url": self.contact_url}
+                "contact_available": self.contact_url is not None, "contact_url": self.contact_url, "bot_url": None}
 
     def admin_server(self, server_id: str, lang: str = "ru") -> dict | None:
         sc, lang = self._ctx(lang)

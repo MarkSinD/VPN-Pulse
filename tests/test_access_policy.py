@@ -20,6 +20,9 @@ def test_global_flags_fail_closed_in_dependency_order():
 def test_server_circuit_breakers_and_success():
     enabled = config(member_registry_enabled=True, grants_enabled=True, issuance_enabled=True)
     assert issuance_decision(enabled, "missing").code == "server_not_found"
+    enabled["servers"][0]["enabled"] = False
+    assert issuance_decision(enabled, "s1").code == "server_disabled"
+    enabled["servers"][0]["enabled"] = True
     enabled["servers"][0]["access"]["issuance_enabled"] = False
     assert issuance_decision(enabled, "s1").code == "server_issuance_disabled"
     enabled["servers"][0]["access"] = {"issuance_enabled": True, "maintenance": True}

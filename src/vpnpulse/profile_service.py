@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import UTC, datetime
 import json
 import re
 import subprocess
@@ -44,7 +45,7 @@ class ProfileService:
         except ValueError as error:
             raise ProfileServiceError(str(error).replace(" ", "_")) from error
         if reservation["replayed"]:
-            return {**reservation, "delivery": None}
+            return {**reservation, "delivery": None, "recoverability": "regenerate_required"}
         operation_id = reservation["operation_id"]
         self.store.set_profile_operation(operation_id, "applying")
         try:
@@ -58,16 +59,31 @@ class ProfileService:
             self.store.fail_profile_issue(operation_id, error_code="PROVISIONER_FAILED", quarantine_hours=hours)
             raise ProfileServiceError("provisioner_failed") from error
         self.store.set_profile_operation(operation_id, "applied")
-        # Delivery is deliberately ephemeral: the store receives only lifecycle state, never PSK/config.
-        self.store.set_profile_operation(operation_id, "delivered")
-        return {**reservation, "profile_state": "delivered", "operation_state": "delivered", "delivery": delivery}
+        # Secret material remains ephemeral. Telegram delivery is a later, independently recorded fact.
+        return {**reservation, "profile_state": "applied", "operation_state": "applied",
+                "delivery": delivery, "recoverability": "client_memory"}
+
+    def pool_status(self, server_id: str) -> dict:
+        server = (self.deployment.get("servers") or {}).get(server_id) or {}
+        status = self.store.profile_pool_status(server_id, list(server.get("addresses") or []))
+        access = self.config.get("access") or {}
+        percent = max(0, min(100, int(access.get("pool_low_percent", 10))))
+        absolute = max(0, int(access.get("pool_low_free_addresses", 3)))
+        status["low"] = status["total"] > 0 and (
+            status["free"] <= absolute or status["free"] / status["total"] * 100 <= percent
+        )
+        return status
 
     def revoke(self, *, member_id: str, profile_id: str, idempotency_key: str) -> dict:
         try:
             operation = self.store.reserve_profile_revoke(member_id, profile_id, idempotency_key=idempotency_key)
         except ValueError as error:
             raise ProfileServiceError(str(error).replace(" ", "_")) from error
-        if operation["replayed"]:
+        # A completed revoke is a safe no-op replay.  A needs_review revoke is
+        # different: the previous remote result was unknown/failed, so the same
+        # idempotent operation must be attempted again before callers may mark
+        # their lifecycle job complete.
+        if operation["replayed"] and operation["operation_state"] != "needs_review":
             return {key: value for key, value in operation.items() if key != "public_key"}
         operation_id = operation["operation_id"]
         self.store.set_profile_operation(operation_id, "applying")
@@ -84,19 +100,46 @@ class ProfileService:
         self.store.release_profile(profile_id, quarantine_hours=hours)
         self.store.set_profile_operation(operation_id, "completed")
         return {"operation_id": operation_id, "operation_state": "completed", "server_id": operation["server_id"],
-                "profile_state": "revoked", "replayed": False}
+                "profile_state": "revoked", "replayed": operation["replayed"]}
 
     def reconcile(self, *, server_id: str) -> dict:
         observed = self.provisioner.inspect(server_id=server_id)
         if observed.get("live_checked") is False:
             raise ProfileServiceError("live_inspection_unavailable")
+        inventory = self.store.sync_peer_inventory(server_id, observed)
         actual = set(observed.get("live_fingerprints") or observed.get("fingerprints") or [])
-        managed = self.store.managed_profile_fingerprints(server_id)
+        managed_profiles = self.store.managed_profiles(server_id)
+        managed = {fingerprint: profile["state"] for fingerprint, profile in managed_profiles.items()}
         expected = set(managed)
+        connected = 0
+        for peer in observed.get("live_peers") or []:
+            profile = managed_profiles.get(str(peer.get("fingerprint") or ""))
+            handshake = peer.get("latest_handshake")
+            if not profile or not isinstance(handshake, int) or handshake <= 0:
+                continue
+            if self.store.mark_profile_connected(
+                profile["id"], datetime.fromtimestamp(handshake, UTC)
+            ):
+                connected += 1
         # Unknown peers are legacy/unmanaged and are report-only by policy; never remove them here.
         return {"server_id": server_id, "managed": len(expected), "observed": len(actual),
                 "missing_managed": sorted(expected - actual), "unmanaged": sorted(actual - expected),
+                "connected_updated": connected, "inventory": inventory,
                 "ok": not (expected - actual)}
+
+    def reconcile_all(self) -> dict:
+        checked = failed = connected_updated = 0
+        for server in self.config.get("servers", []):
+            access = server.get("access") or {}
+            if server.get("enabled", True) is False or access.get("issuance_enabled") is not True:
+                continue
+            try:
+                result = self.reconcile(server_id=server["id"])
+                checked += 1
+                connected_updated += result["connected_updated"]
+            except Exception:
+                failed += 1
+        return {"checked": checked, "failed": failed, "connected_updated": connected_updated}
 
     def process_lifecycle_jobs(self) -> dict:
         processed = failed = 0
@@ -112,6 +155,25 @@ class ProfileService:
                 self.store.finish_lifecycle_job(job["id"], error=type(error).__name__)
                 failed += 1
         return {"processed": processed, "failed": failed}
+
+    def cleanup_orphan_profiles(self, *, limit: int = 20) -> dict:
+        """Revoke profiles whose secret config was lost before Telegram delivery.
+
+        A private key is generated only in the WebView and is never stored. Once that WebView is
+        gone there is nothing useful to resend, so deterministic revoke + a fresh issue is the only
+        safe recovery path.
+        """
+        access = self.config.get("access") or {}
+        age = int(access.get("orphan_profile_ttl_minutes", 30))
+        cleaned = failed = 0
+        for profile in self.store.orphan_profiles_due(older_than_minutes=age, limit=limit):
+            try:
+                self.revoke(member_id=profile["member_id"], profile_id=profile["id"],
+                            idempotency_key=f"orphan-cleanup:{profile['id']}")
+                cleaned += 1
+            except Exception:
+                failed += 1
+        return {"cleaned": cleaned, "failed": failed}
 
 
 class SshProvisioner:

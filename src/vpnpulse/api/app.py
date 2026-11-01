@@ -11,6 +11,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal
 from uuid import uuid4
+import logging
 
 import jsonschema
 from fastapi import Cookie, FastAPI, Header, HTTPException, Request, Response
@@ -18,6 +19,17 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from vpnpulse.api import schemas
+from vpnpulse.admin_directory import (
+    ATTENTION_WEIGHT,
+    DirectoryCursorError,
+    member_directory,
+    peer_directory,
+)
+from vpnpulse.admin_directory_repository import (
+    AdminDirectoryRepository,
+    MemberDirectoryQuery,
+    PeerDirectoryQuery,
+)
 from vpnpulse.api.read_model import ReadModel, ReadModelUnavailable, StatusOnlyReadModel, pick_language
 from vpnpulse.api.security import RateLimiter, client_address
 from vpnpulse.auth import AuthenticationError, MembershipChecker, validate_telegram_init_data
@@ -26,7 +38,24 @@ from vpnpulse.storage.database import apply_migrations, connect
 from vpnpulse.storage.store import SqliteStore, sync_servers
 
 # The version the API reports is the contract it implements; a test keeps the two equal.
-API_VERSION = "1.8.1"
+API_VERSION = "2.3.0"
+log = logging.getLogger(__name__)
+
+
+def _validate_multi(value: str | None, allowed: set[str], code: str) -> None:
+    if value is None:
+        return
+    selected = {part for part in value.split(",") if part}
+    if not selected or not selected.issubset(allowed):
+        raise HTTPException(status_code=400, detail={"code": code})
+
+
+def _directory_cursor_problem(error: DirectoryCursorError, prefix: str) -> HTTPException:
+    if error.code == "stale":
+        return HTTPException(status_code=409,
+                             detail={"code": "DIRECTORY_SNAPSHOT_CHANGED", "restart_required": True})
+    suffix = {"invalid": "INVALID", "query_mismatch": "QUERY_MISMATCH"}.get(error.code, "INVALID")
+    return HTTPException(status_code=400, detail={"code": f"{prefix}_CURSOR_{suffix}"})
 
 
 class SessionInput(BaseModel):
@@ -105,6 +134,12 @@ class GrantStateInput(BaseModel):
     state: Literal["active", "suspended", "revoked"]
 
 
+class PeerAssignmentInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    member_id: str = Field(min_length=1, max_length=128)
+    role: Literal["primary", "reserve", "legacy"] = "legacy"
+
+
 class ProfileIssueInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
     public_key: str = Field(pattern=r"^[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]=$")
@@ -145,7 +180,8 @@ def create_app(
     now: Callable[[], datetime] = lambda: datetime.now(UTC),
     limits: bool = True,
     profile_service: ProfileService | None = None,
-    profile_sender: Callable[[int, str, str], bool] | None = None,
+    profile_sender: Callable[[int, str, str], object] | None = None,
+    access_request_notifier: Callable[[dict, dict], bool] | None = None,
 ) -> FastAPI:
     """Build the API. Reads: `read_model` (or the legacy status-only `status_provider`); writes: `store`.
 
@@ -162,16 +198,40 @@ def create_app(
         store = SqliteStore(connection, analytics_schema=analytics_schema, config=config, pepper=bot_token, now=now)
     if config and config.get("servers"):
         sync_servers(store.db, config, now())  # rows that notes, reports and observations reference
+    directory = AdminDirectoryRepository(store.db, cursor_secret=store.pepper or bot_token, now=now)
+    directory_engine = ((config or {}).get("access") or {}).get("admin_directory_engine", "sql_v2")
     app = FastAPI(title="VPN Pulse API", version=API_VERSION)
     limiter = RateLimiter(now)
     # sessions: members behind one carrier NAT open the app together during an outage — 60, not 20
     limited = {"/api/v1/sessions": 60, "/api/v1/probe/enroll": 20,
                "/api/v1/probe/reports": 120, "/api/v1/analytics/events:batch": 60}
 
+    actions = {
+        "SESSION_EXPIRED": ("reopen_app", True),
+        "MEMBERSHIP_REQUIRED": ("contact_owner", False),
+        "ACTIVE_GRANT_REQUIRED": ("request_access", False),
+        "TELEGRAM_BOT_START_REQUIRED": ("open_bot", False),
+        "TELEGRAM_DELIVERY_FAILED": ("retry", True),
+        "TELEGRAM_DELIVERY_UNAVAILABLE": ("retry_later", True),
+        "ADDRESS_POOL_EXHAUSTED": ("choose_another_server", False),
+        "POOL_UNAVAILABLE": ("choose_another_server", False),
+        "PROFILE_ALREADY_DELIVERED": ("check_import", False),
+        "PROFILE_DELIVERY_IN_PROGRESS": ("retry_later", True),
+        "PROFILE_REGEN_REQUIRED": ("regenerate", False),
+        "PROVISIONER_RESULT_UNKNOWN": ("contact_owner", False),
+        "ISSUANCE_UNAVAILABLE": ("retry_later", True),
+        "SERVER_DISABLED": ("choose_another_server", False),
+        "SERVER_MAINTENANCE": ("choose_another_server", False),
+        "SERVER_ISSUANCE_DISABLED": ("choose_another_server", False),
+        "DIRECTORY_SNAPSHOT_CHANGED": ("retry", True),
+    }
+
     def raw_problem(request: Request, status: int, code: str, headers: dict | None = None):
+        action, retryable = actions.get(code, ("contact_owner" if status >= 500 else "retry", status >= 500))
         return JSONResponse(status_code=status, media_type="application/problem+json", headers=headers,
                             content={"type": f"/problems/{code.lower()}", "title": code.replace("_", " ").title(),
                                      "status": status, "code": code,
+                                     "action": action, "retryable": retryable,
                                      "trace_id": request.headers.get("x-request-id") or uuid4().hex})
 
     @app.middleware("http")
@@ -193,10 +253,18 @@ def create_app(
         limit = limited.get(request.url.path) if limits and request.method == "POST" else None
         if limits and request.method == "POST" and request.url.path.startswith("/api/v1/access/servers/") and request.url.path.endswith("/profiles"):
             limit = 5
+        if limits and request.method == "POST" and request.url.path.startswith("/api/v1/access/profiles/"):
+            limit = (10 if request.url.path.endswith(("/send", "/download-confirmation"))
+                     else 5 if request.url.path.endswith("/recover") else limit)
         if limits and request.method == "DELETE" and request.url.path.startswith("/api/v1/access/profiles/"):
             limit = 10
         if limit:
-            allowed, retry = limiter.allow(request.url.path, client_address(request), limit)
+            # Telegram clients often share one carrier-NAT address. Profile operations are limited
+            # per authenticated session so one member cannot throttle the whole group.
+            identity = client_address(request)
+            if request.url.path.startswith("/api/v1/access/") and request.cookies.get("vpnpulse_session"):
+                identity = "session:" + request.cookies["vpnpulse_session"]
+            allowed, retry = limiter.allow(request.url.path, identity, limit)
             if not allowed:
                 return raw_problem(request, 429, "RATE_LIMITED", {"Retry-After": str(retry)})
         return await call_next(request)
@@ -210,6 +278,8 @@ def create_app(
         detail = error.detail if isinstance(error.detail, dict) else {}
         code = str(detail.get("code", "HTTP_ERROR"))
         trace_id = request.headers.get("x-request-id") or uuid4().hex
+        action, retryable = actions.get(code, ("contact_owner" if error.status_code >= 500 else "retry",
+                                                error.status_code >= 500))
         return JSONResponse(
             status_code=error.status_code,
             media_type="application/problem+json",
@@ -218,7 +288,10 @@ def create_app(
                 "title": code.replace("_", " ").title(),
                 "status": error.status_code,
                 "code": code,
+                "action": action,
+                "retryable": retryable,
                 "trace_id": trace_id,
+                **({"restart_required": True} if detail.get("restart_required") else {}),
             },
         )
 
@@ -283,7 +356,16 @@ def create_app(
         session = require_session(vpnpulse_session)
         if not session.identity.member_id:
             raise HTTPException(status_code=409, detail={"code": "MEMBER_REGISTRY_REQUIRED"})
-        return store.request_access(session.identity.member_id, now())
+        existing = store.pending_access_request(session.identity.member_id)
+        result = store.request_access(session.identity.member_id, now())
+        if existing is None and access_request_notifier is not None:
+            member = store.member_label(session.identity.member_id) or {}
+            try:
+                access_request_notifier(member, result)
+            except Exception as error:
+                # The request is durable; an owner notification must never turn a successful write into 500.
+                log.warning("access request notification failed: %s", type(error).__name__)
+        return result
 
     @app.get("/api/v1/access", response_model=schemas.MemberAccess)
     def my_access(vpnpulse_session: str | None = Cookie(default=None)):
@@ -291,7 +373,76 @@ def create_app(
         if not session.identity.member_id:
             raise HTTPException(status_code=409, detail={"code": "MEMBER_REGISTRY_REQUIRED"})
         return {"grants": store.member_access(session.identity.member_id, now()),
-                "request": store.pending_access_request(session.identity.member_id)}
+                "request": store.pending_access_request(session.identity.member_id),
+                "bot_contact": store.bot_contact(session.identity.member_id)}
+
+    @app.get("/api/v1/access/servers", response_model=schemas.AccessServers)
+    def access_servers(request: Request, vpnpulse_session: str | None = Cookie(default=None)):
+        require_session(vpnpulse_session)
+        lang = lang_of(request)
+        eligible = []
+        priorities: dict[str, tuple[int, int]] = {}
+        for order, server in enumerate((config or {}).get("servers", [])):
+            access_cfg = server.get("access") or {}
+            if server.get("enabled", True) is False:
+                availability = "disabled"
+            elif access_cfg.get("maintenance") is True:
+                availability = "maintenance"
+            elif access_cfg.get("issuance_enabled") is not True or profile_service is None:
+                availability = "disabled"
+            else:
+                pool = profile_service.pool_status(server["id"])
+                availability = "exhausted" if pool["exhausted"] else "low" if pool["low"] else "available"
+            raw_name = server.get("public_name") or server.get("name") or server["id"]
+            name = (raw_name.get(lang) or raw_name.get("ru") or next(iter(raw_name.values()), server["id"])) \
+                if isinstance(raw_name, dict) else str(raw_name)
+            raw_purpose = server.get("purpose")
+            purpose = ((raw_purpose.get(lang) or raw_purpose.get("ru") or next(iter(raw_purpose.values()), None))
+                       if isinstance(raw_purpose, dict) else raw_purpose)
+            item = {"id": server["id"], "name": name, "country_code": server.get("country_code") or "ZZ",
+                    "purpose": str(purpose) if purpose else None,
+                    "recommended": False, "availability": availability}
+            eligible.append(item)
+            # Lower values are more preferable (the same rule is used by the status recommender).
+            priorities[item["id"]] = (int(server.get("recommended_priority", 100)), order)
+        recommendable = [item for item in eligible if item["availability"] in {"available", "low"}]
+        recommended = min(
+            recommendable,
+            key=lambda item: (item["availability"] != "available", *priorities[item["id"]]),
+            default=None,
+        )
+        if recommended:
+            recommended["recommended"] = True
+        return {"items": eligible}
+
+    def check_delivery_channel(member_id: str) -> dict:
+        current = store.bot_contact(member_id)
+        telegram_id = store.telegram_id_for_member(member_id)
+        checker = getattr(profile_sender, "check", None) if profile_sender is not None else None
+        if telegram_id is None or checker is None:
+            if current["state"] == "ready":
+                return current  # compatibility for an injected sender without a preflight method
+            raise HTTPException(status_code=409, detail={"code": "TELEGRAM_BOT_START_REQUIRED"})
+        try:
+            result = checker(telegram_id)
+        except Exception as error:
+            log.warning("telegram delivery preflight failed: %s", type(error).__name__)
+            raise HTTPException(status_code=503, detail={"code": "TELEGRAM_DELIVERY_UNAVAILABLE"}) from error
+        if isinstance(result, dict) and result.get("ok") is True:
+            store.set_bot_contact_state(member_id, "ready", source="write_access", now=now())
+            return store.bot_contact(member_id)
+        code = result.get("safe_code") if isinstance(result, dict) else "TELEGRAM_DELIVERY_UNAVAILABLE"
+        if code == "TELEGRAM_BOT_START_REQUIRED":
+            store.set_bot_contact_state(member_id, "blocked", source="delivery_failure", now=now())
+        status = 409 if code == "TELEGRAM_BOT_START_REQUIRED" else 503
+        raise HTTPException(status_code=status, detail={"code": code})
+
+    @app.post("/api/v1/access/delivery-channel:check", response_model=schemas.BotContact)
+    def delivery_channel_check(vpnpulse_session: str | None = Cookie(default=None)):
+        session = require_session(vpnpulse_session)
+        if not session.identity.member_id:
+            raise HTTPException(status_code=409, detail={"code": "MEMBER_REGISTRY_REQUIRED"})
+        return check_delivery_channel(session.identity.member_id)
 
     @app.post("/api/v1/access/servers/{server_id}/profiles", response_model=schemas.ProfileIssueResponse,
               status_code=201)
@@ -307,11 +458,14 @@ def create_app(
             raise HTTPException(status_code=503, detail={"code": "ISSUANCE_UNAVAILABLE"})
         if not idempotency_key or len(idempotency_key) > 128:
             raise HTTPException(status_code=400, detail={"code": "IDEMPOTENCY_KEY_REQUIRED"})
+        check_delivery_channel(session.identity.member_id)
         try:
             return profile_service.issue(member_id=session.identity.member_id, server_id=server_id,
                                          public_key=payload.public_key, idempotency_key=idempotency_key)
         except ProfileServiceError as error:
-            status = 409 if error.code in {"active_grant_required", "profile_already_exists"} else 503
+            status = (404 if error.code == "server_not_found" else 409 if error.code in {
+                "active_grant_required", "profile_already_exists", "address_pool_exhausted"
+            } else 503)
             raise HTTPException(status_code=status, detail={"code": error.code.upper()}) from error
 
     @app.get("/api/v1/access/profiles", response_model=schemas.ProfileList)
@@ -334,8 +488,60 @@ def create_app(
         telegram_id = store.telegram_id_for_member(member_id)
         if profile_sender is None or telegram_id is None:
             raise HTTPException(status_code=503, detail={"code": "TELEGRAM_DELIVERY_UNAVAILABLE"})
-        if not profile_sender(telegram_id, f"vpn-{profile['server_id']}.conf", payload.config):
-            raise HTTPException(status_code=502, detail={"code": "TELEGRAM_DELIVERY_FAILED"})
+        try:
+            attempt = store.start_profile_delivery(profile_id, now=now())
+        except ValueError as error:
+            message = str(error)
+            code = ("PROFILE_ALREADY_DELIVERED" if "already delivered" in message else
+                    "PROFILE_DELIVERY_IN_PROGRESS" if "delivery in progress" in message else
+                    "PROFILE_NOT_FOUND")
+            raise HTTPException(status_code=409 if code != "PROFILE_NOT_FOUND" else 404,
+                                detail={"code": code}) from error
+        try:
+            delivery = profile_sender(telegram_id, f"vpn-{profile['server_id']}.conf", payload.config)
+        except Exception as error:
+            store.finish_profile_delivery(attempt["id"], succeeded=False,
+                                          safe_code="TELEGRAM_DELIVERY_FAILED", now=now())
+            log.warning("telegram profile delivery failed: %s", type(error).__name__)
+            raise HTTPException(status_code=502, detail={"code": "TELEGRAM_DELIVERY_FAILED"}) from error
+        succeeded = delivery is True or (isinstance(delivery, dict) and delivery.get("ok") is True)
+        if not succeeded:
+            code = (delivery.get("safe_code") if isinstance(delivery, dict) else delivery) \
+                if delivery is not False else "TELEGRAM_DELIVERY_FAILED"
+            code = code if isinstance(code, str) else "TELEGRAM_DELIVERY_FAILED"
+            store.finish_profile_delivery(attempt["id"], succeeded=False, safe_code=code, now=now())
+            raise HTTPException(status_code=409 if code == "TELEGRAM_BOT_START_REQUIRED" else 502,
+                                detail={"code": code})
+        message_id = delivery.get("message_id") if isinstance(delivery, dict) else None
+        store.finish_profile_delivery(attempt["id"], succeeded=True, telegram_message_id=message_id, now=now())
+        return Response(status_code=204, headers={"Cache-Control": "no-store", "Pragma": "no-cache"})
+
+    @app.post("/api/v1/access/profiles/{profile_id}/recover", response_model=schemas.ProfileRevokeResponse)
+    def recover_profile(profile_id: str,
+                        idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+                        vpnpulse_session: str | None = Cookie(default=None)):
+        session = require_session(vpnpulse_session)
+        if not session.identity.member_id:
+            raise HTTPException(status_code=409, detail={"code": "MEMBER_REGISTRY_REQUIRED"})
+        if profile_service is None:
+            raise HTTPException(status_code=503, detail={"code": "ISSUANCE_UNAVAILABLE"})
+        if not idempotency_key or len(idempotency_key) > 128:
+            raise HTTPException(status_code=400, detail={"code": "IDEMPOTENCY_KEY_REQUIRED"})
+        try:
+            return profile_service.revoke(member_id=session.identity.member_id, profile_id=profile_id,
+                                          idempotency_key=idempotency_key)
+        except ProfileServiceError as error:
+            status = 404 if error.code == "profile_not_found" else 503
+            raise HTTPException(status_code=status, detail={"code": error.code.upper()}) from error
+
+    @app.post("/api/v1/access/profiles/{profile_id}/download-confirmation", status_code=204)
+    def confirm_profile_download(profile_id: str,
+                                 vpnpulse_session: str | None = Cookie(default=None)):
+        session = require_session(vpnpulse_session)
+        if not session.identity.member_id:
+            raise HTTPException(status_code=409, detail={"code": "MEMBER_REGISTRY_REQUIRED"})
+        if not store.confirm_profile_download(session.identity.member_id, profile_id, now=now()):
+            raise HTTPException(status_code=404, detail={"code": "PROFILE_NOT_FOUND"})
         return Response(status_code=204, headers={"Cache-Control": "no-store", "Pragma": "no-cache"})
 
     @app.delete("/api/v1/access/profiles/{profile_id}", response_model=schemas.ProfileRevokeResponse)
@@ -356,10 +562,161 @@ def create_app(
             status = 404 if error.code == "profile_not_found" else 503
             raise HTTPException(status_code=status, detail={"code": error.code.upper()}) from error
 
-    @app.get("/api/v1/admin/members", response_model=schemas.AdminMembers)
-    def admin_members(vpnpulse_session: str | None = Cookie(default=None)):
+    @app.get("/api/v1/admin/dashboard/summary", response_model=schemas.AdminDashboardSummary)
+    def admin_dashboard_summary(vpnpulse_session: str | None = Cookie(default=None)):
         require_session(vpnpulse_session, "admin")
-        return {"coverage": store.member_coverage(), "items": store.list_members()}
+        return store.admin_dashboard_summary(now=now())
+
+    @app.get("/api/v1/admin/members", response_model=schemas.AdminMembers)
+    def admin_members(q: str | None = None, preset: str = "all", membership_state: str | None = None,
+                      state: str | None = None, attention: str | None = None, key_count: str | None = None,
+                      server_id: str | None = None, bot_state: str | None = None,
+                      activity: str | None = None, source: str | None = None, traffic: str | None = None,
+                      grant_state: str | None = None, sort: str = "attention", direction: str | None = None,
+                      cursor: str | None = None, limit: int = 25,
+                      vpnpulse_session: str | None = Cookie(default=None)):
+        require_session(vpnpulse_session, "admin")
+        membership_state = membership_state or state  # v2.1 compatibility alias
+        if ((q is not None and len(q) > 160) or (cursor is not None and len(cursor) > 1024)
+                or not 1 <= limit <= 100):
+            raise HTTPException(status_code=400, detail={"code": "MEMBER_QUERY_INVALID"})
+        if preset not in {"all", "attention", "no_keys", "inactive", "left"} or sort not in {
+            "attention", "last_activity", "traffic", "key_count", "name", "first_seen"
+        } or direction not in {None, "asc", "desc"}:
+            raise HTTPException(status_code=400, detail={"code": "MEMBER_QUERY_INVALID"})
+        _validate_multi(membership_state, {"active", "left", "banned", "unknown"}, "MEMBER_QUERY_INVALID")
+        _validate_multi(attention, set(ATTENTION_WEIGHT), "MEMBER_QUERY_INVALID")
+        _validate_multi(key_count, {"none", "1", "2_3", "4_plus"}, "MEMBER_QUERY_INVALID")
+        _validate_multi(bot_state, {"ready", "blocked", "unknown"}, "MEMBER_QUERY_INVALID")
+        _validate_multi(activity, {"24h", "7d", "30d", "inactive", "never"}, "MEMBER_QUERY_INVALID")
+        _validate_multi(source, {"managed", "legacy"}, "MEMBER_QUERY_INVALID")
+        _validate_multi(traffic, {"collecting", "partial", "zero", "lt_1gb", "1_10gb", "gt_10gb"}, "MEMBER_QUERY_INVALID")
+        _validate_multi(grant_state, {"active", "suspended", "revoked", "none"}, "MEMBER_QUERY_INVALID")
+        params = {key: value for key, value in {
+            "q": q, "preset": preset, "membership_state": membership_state, "attention": attention,
+            "key_count": key_count, "server_id": server_id, "bot_state": bot_state, "activity": activity,
+            "source": source, "traffic": traffic, "grant_state": grant_state, "sort": sort,
+            "direction": direction,
+        }.items() if value is not None}
+        query = MemberDirectoryQuery(**params)
+        try:
+            if directory_engine == "python_v1":
+                peers = store.list_peer_inventory(limit=100000, now=now())["items"]
+                page = member_directory(store.list_members(), peers, now=now(), params=params, limit=limit, cursor=cursor)
+            else:
+                page = directory.members(params=query, limit=limit, cursor=cursor)
+                if directory_engine == "shadow" and cursor is None:
+                    legacy_peers = store.list_peer_inventory(limit=100000, now=now())["items"]
+                    legacy = member_directory(store.list_members(), legacy_peers, now=now(), params=params, limit=limit, cursor=None)
+                    if [item["id"] for item in legacy["items"]] != [item["id"] for item in page["items"]]:
+                        log.warning("admin_directory_shadow_mismatch entity=member sql_total=%s legacy_total=%s",
+                                    page["total"], legacy["total"])
+        except DirectoryCursorError as error:
+            raise _directory_cursor_problem(error, "MEMBER") from error
+        return {"coverage": store.member_coverage(), **page}
+
+    @app.get("/api/v1/admin/members/{member_id}", response_model=schemas.AdminMemberDetail)
+    def admin_member_detail(member_id: str, vpnpulse_session: str | None = Cookie(default=None)):
+        require_session(vpnpulse_session, "admin")
+        member = directory.member(member_id)
+        if member is None:
+            raise HTTPException(status_code=404, detail={"code": "MEMBER_NOT_FOUND"})
+        peers = directory.peers(params={"owner_id": member_id, "preset": "all", "sort": "server",
+                                            "direction": "asc"}, limit=1000, cursor=None)["items"]
+        return {"member": member, "peers": peers, "usage": directory.member_usage(member_id, days=30)}
+
+    @app.get("/api/v1/admin/members/{member_id}/usage", response_model=schemas.MemberUsage)
+    def admin_member_usage(member_id: str, range: str = "30d",
+                           vpnpulse_session: str | None = Cookie(default=None)):
+        require_session(vpnpulse_session, "admin")
+        days = {"24h": 1, "7d": 7, "30d": 30}.get(range)
+        if days is None:
+            raise HTTPException(status_code=400, detail={"code": "USAGE_RANGE_INVALID"})
+        if store.member_label(member_id) is None:
+            raise HTTPException(status_code=404, detail={"code": "MEMBER_NOT_FOUND"})
+        return directory.member_usage(member_id, days=days)
+
+    @app.get("/api/v1/admin/peers", response_model=schemas.PeerPage)
+    def admin_peers(q: str | None = None, preset: str = "all", state: str | None = None,
+                    server_id: str | None = None, assignment: str | None = None, owner_id: str | None = None,
+                    activity: str | None = None, source: str | None = None, role: str | None = None,
+                    method: str | None = None, traffic: str | None = None, conflict: str | None = None,
+                    sort: str = "attention", direction: str | None = None,
+                    cursor: str | None = None, limit: int = 25,
+                    vpnpulse_session: str | None = Cookie(default=None)):
+        require_session(vpnpulse_session, "admin")
+        if ((q is not None and len(q) > 160) or (cursor is not None and len(cursor) > 1024)
+                or not 1 <= limit <= 100):
+            raise HTTPException(status_code=400, detail={"code": "PEER_QUERY_INVALID"})
+        if preset not in {"all", "active_unlinked", "unlinked", "never", "problems"} or sort not in {
+            "attention", "last_handshake", "traffic", "owner", "server", "label", "first_seen", "address"
+        } or direction not in {None, "asc", "desc"}:
+            raise HTTPException(status_code=400, detail={"code": "PEER_QUERY_INVALID"})
+        _validate_multi(state, {"present", "missing", "revoked"}, "PEER_QUERY_INVALID")
+        _validate_multi(assignment, {"linked", "unlinked"}, "PEER_QUERY_INVALID")
+        _validate_multi(activity, {"24h", "7d", "30d", "inactive", "never"}, "PEER_QUERY_INVALID")
+        _validate_multi(source, {"managed", "legacy"}, "PEER_QUERY_INVALID")
+        _validate_multi(role, {"primary", "reserve", "legacy"}, "PEER_QUERY_INVALID")
+        _validate_multi(method, {"managed", "manual", "imported"}, "PEER_QUERY_INVALID")
+        _validate_multi(traffic, {"collecting", "partial", "zero", "lt_1gb", "1_10gb", "gt_10gb"}, "PEER_QUERY_INVALID")
+        _validate_multi(conflict, {"same_server", "duplicate_address"}, "PEER_QUERY_INVALID")
+        params = {key: value for key, value in {
+            "q": q, "preset": preset, "state": state, "server_id": server_id, "assignment": assignment,
+            "owner_id": owner_id, "activity": activity, "source": source, "role": role, "method": method,
+            "traffic": traffic, "conflict": conflict, "sort": sort, "direction": direction,
+        }.items() if value is not None}
+        query = PeerDirectoryQuery(**params)
+        try:
+            if directory_engine == "python_v1":
+                peers = store.list_peer_inventory(limit=100000, now=now())["items"]
+                return peer_directory(peers, now=now(), params=params, limit=limit, cursor=cursor)
+            page = directory.peers(params=query, limit=limit, cursor=cursor)
+            if directory_engine == "shadow" and cursor is None:
+                legacy_peers = store.list_peer_inventory(limit=100000, now=now())["items"]
+                legacy = peer_directory(legacy_peers, now=now(), params=params, limit=limit, cursor=None)
+                if [item["id"] for item in legacy["items"]] != [item["id"] for item in page["items"]]:
+                    log.warning("admin_directory_shadow_mismatch entity=peer sql_total=%s legacy_total=%s",
+                                page["total"], legacy["total"])
+            return page
+        except DirectoryCursorError as error:
+            raise _directory_cursor_problem(error, "PEER") from error
+
+    @app.get("/api/v1/admin/peers/{peer_id}", response_model=schemas.PeerDetail)
+    def admin_peer_detail(peer_id: str, vpnpulse_session: str | None = Cookie(default=None)):
+        require_session(vpnpulse_session, "admin")
+        peer = directory.peer(peer_id)
+        if peer is None:
+            raise HTTPException(status_code=404, detail={"code": "PEER_NOT_FOUND"})
+        return peer
+
+    @app.post("/api/v1/admin/peers/{peer_id}/assignment", response_model=schemas.PeerAssignment, status_code=201)
+    def admin_assign_peer(peer_id: str, payload: PeerAssignmentInput, request: Request,
+                          vpnpulse_session: str | None = Cookie(default=None)):
+        session = require_session(vpnpulse_session, "admin")
+        try:
+            result = store.assign_peer(peer_id, payload.member_id, actor=session.token, role=payload.role, now=now())
+        except LookupError as error:
+            raise HTTPException(status_code=404, detail={"code": "PEER_OR_MEMBER_NOT_FOUND"}) from error
+        except ValueError as error:
+            raise HTTPException(status_code=409, detail={"code": "PEER_ALREADY_ASSIGNED"}) from error
+        store.audit(actor=session.token, role="admin", action="peer.assign", target_type="peer",
+                    target_id=peer_id, details={"member_id": payload.member_id, "role": payload.role},
+                    trace_id=trace_of(request), now=now())
+        return result
+
+    @app.delete("/api/v1/admin/peers/{peer_id}/assignment", status_code=204)
+    def admin_unassign_peer(peer_id: str, request: Request,
+                            vpnpulse_session: str | None = Cookie(default=None)):
+        session = require_session(vpnpulse_session, "admin")
+        try:
+            changed = store.unassign_peer(peer_id, now=now())
+        except ValueError as error:
+            raise HTTPException(status_code=409, detail={"code": "MANAGED_ASSIGNMENT_IMMUTABLE"}) from error
+        if not changed:
+            raise HTTPException(status_code=404, detail={"code": "PEER_ASSIGNMENT_NOT_FOUND"})
+        store.audit(actor=session.token, role="admin", action="peer.unassign", target_type="peer",
+                    target_id=peer_id, details={}, trace_id=trace_of(request), now=now())
+        return Response(status_code=204)
 
     @app.post("/api/v1/admin/members/{member_id}/grants", response_model=schemas.AccessGrant, status_code=201)
     def admin_grant(member_id: str, payload: GrantInput, request: Request,
@@ -377,6 +734,17 @@ def create_app(
         store.audit(actor=session.token, role="admin", action="access.grant", target_type="member",
                     target_id=member_id, details={"server_id": payload.server_id}, trace_id=trace_of(request), now=now())
         return {**grant, "server_id": payload.server_id, "reason": payload.reason}
+
+    @app.delete("/api/v1/admin/access-requests/{request_id}", status_code=204)
+    def admin_deny_access_request(request_id: str, request: Request,
+                                  vpnpulse_session: str | None = Cookie(default=None)):
+        session = require_session(vpnpulse_session, "admin")
+        if not store.deny_access_request(request_id, actor=session.token, now=now()):
+            raise HTTPException(status_code=404, detail={"code": "ACCESS_REQUEST_NOT_FOUND"})
+        store.audit(actor=session.token, role="admin", action="access.request.deny",
+                    target_type="access_request", target_id=request_id, details={},
+                    trace_id=trace_of(request), now=now())
+        return Response(status_code=204)
 
     @app.patch("/api/v1/admin/grants/{grant_id}", status_code=204)
     def admin_grant_state(grant_id: str, payload: GrantStateInput, request: Request,
@@ -475,7 +843,27 @@ def create_app(
     @app.get("/api/v1/admin/overview", response_model=schemas.AdminOverview)
     def admin_overview(request: Request, vpnpulse_session: str | None = Cookie(default=None)):
         require_session(vpnpulse_session, "admin")
-        return read_model.admin_overview(lang_of(request))
+        lang = lang_of(request)
+        result = read_model.admin_overview(lang)
+        if profile_service is not None:
+            items = list(result.get("attention_items") or [])
+            for server in (config or {}).get("servers", []):
+                if not (server.get("access") or {}).get("issuance_enabled"):
+                    continue
+                pool = profile_service.pool_status(server["id"])
+                if not (pool["exhausted"] or pool["low"]):
+                    continue
+                exhausted = pool["exhausted"]
+                message = (("Пул адресов исчерпан" if exhausted else f"В пуле осталось адресов: {pool['free']}")
+                           if lang == "ru" else
+                           ("Address pool is exhausted" if exhausted else f"Address pool remaining: {pool['free']}"))
+                items.append({"severity": "high" if exhausted else "medium",
+                              "code": "ADDRESS_POOL_EXHAUSTED" if exhausted else "ADDRESS_POOL_LOW",
+                              "message": message, "server_id": server["id"]})
+            order = {"high": 0, "medium": 1, "low": 2}
+            items.sort(key=lambda item: order.get(item.get("severity"), 3))
+            result = {**result, "attention_items": items[:100]}
+        return result
 
     @app.post("/api/v1/admin/probe-enrollments", status_code=201)
     def create_enrollment(payload: EnrollmentInput, request: Request, vpnpulse_session: str | None = Cookie(default=None)):

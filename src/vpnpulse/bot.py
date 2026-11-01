@@ -4,7 +4,8 @@ Everything else — outage and recovery messages — is sent by the monitoring l
 notification queue; this process only listens. It is the single `getUpdates` consumer of the token
 (a second one would steal updates), reads only private-chat messages, replies to `/start` (and
 `/help`) in the installation's default language with one Web App button, and ignores every other
-update. It stores nothing: no user ids, no texts, no counters.
+update. When the access registry is enabled, the caller may record only the fact that `/start` or
+write access was granted; message text is never stored.
 """
 from __future__ import annotations
 
@@ -34,7 +35,10 @@ class TelegramBot:
         opener: Callable | None = None,
         timeout: int = 50,
         membership_handler: Callable[[dict], None] | None = None,
+        contact_handler: Callable[[dict], None] | None = None,
         maintenance: Callable[[], None] | None = None,
+        coverage_chat_id: str | int | None = None,
+        coverage_handler: Callable[[int], None] | None = None,
     ) -> None:
         self.token = token
         self.app_url = app_url
@@ -43,12 +47,16 @@ class TelegramBot:
         self.opener = opener or urllib.request.urlopen
         self.timeout = timeout
         self.membership_handler = membership_handler
+        self.contact_handler = contact_handler
         self.maintenance = maintenance
+        self.coverage_chat_id = coverage_chat_id
+        self.coverage_handler = coverage_handler
+        self._poll_count = 0
         self.offset: int | None = None
         self._stop = False
 
     # ---------- Bot API ----------
-    def _call(self, method: str, **params) -> dict | None:
+    def _call(self, method: str, **params):
         body = json.dumps(params).encode()
         request = urllib.request.Request(
             f"https://api.telegram.org/bot{self.token}/{method}", data=body, headers={"Content-Type": "application/json"}, method="POST"
@@ -67,6 +75,21 @@ class TelegramBot:
             return None
         return payload.get("result")
 
+    def _run_maintenance(self) -> None:
+        if self.maintenance:
+            self.maintenance()
+        self._poll_count += 1
+        # One count snapshot roughly every 15 minutes at the default long-poll interval. It is an
+        # estimate for Admin coverage, never a substitute for per-member membership checks.
+        if (self.coverage_handler and self.coverage_chat_id is not None
+                and self._poll_count % 20 == 1):
+            count = self._call("getChatMemberCount", chat_id=self.coverage_chat_id)
+            if isinstance(count, int) and count >= 0:
+                try:
+                    self.coverage_handler(count)
+                except Exception as error:
+                    log.error("membership coverage snapshot failed: %s", type(error).__name__)
+
     # ---------- one poll ----------
     def poll_once(self) -> int:
         """Fetch pending updates, answer the commands, advance the offset. Returns the number of replies."""
@@ -77,8 +100,7 @@ class TelegramBot:
         if updates is None:
             raise ConnectionError("getUpdates failed")  # run_forever backs off instead of spinning
         if not updates:
-            if self.maintenance:
-                self.maintenance()
+            self._run_maintenance()
             return 0
         replies = 0
         for update in updates:
@@ -92,17 +114,29 @@ class TelegramBot:
             message = update.get("message") or {}
             chat = message.get("chat") or {}
             text = (message.get("text") or "").strip()
-            if chat.get("type") != "private" or not text:
+            if chat.get("type") != "private":
+                continue
+            if message.get("write_access_allowed") and self.contact_handler:
+                try:
+                    self.contact_handler(message)
+                except Exception as error:
+                    log.error("bot contact update failed: %s", type(error).__name__)
+                continue
+            if not text:
                 continue
             command = text.split()[0].split("@")[0].lower()
             if command not in COMMANDS:
                 continue
+            if command == "/start" and self.contact_handler:
+                try:
+                    self.contact_handler(message)
+                except Exception as error:
+                    log.error("bot contact update failed: %s", type(error).__name__)
             if self.reply(chat["id"], self.default_language):  # the app has the language switch
                 replies += 1
         if replies:
             log.info("bot replied", extra={"event": "bot.reply", "details": {"replies": replies}})  # a count, never who
-        if self.maintenance:
-            self.maintenance()
+        self._run_maintenance()
         return replies
 
     def reply(self, chat_id: int, lang: str) -> bool:

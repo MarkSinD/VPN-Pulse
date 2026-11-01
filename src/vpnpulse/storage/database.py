@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import sqlite3
 import threading
+from contextlib import contextmanager
 from pathlib import Path
 
 
@@ -76,6 +77,29 @@ class SerializedConnection(sqlite3.Connection):
     def __exit__(self, exc_type, exc_value, traceback):
         try:
             return super().__exit__(exc_type, exc_value, traceback)
+        finally:
+            self._lock.release()
+
+    @contextmanager
+    def read_snapshot(self):
+        """Hold the connection lock and one SQLite read snapshot across related SELECTs.
+
+        Directory pages return items, totals and facets that must describe the same database state.
+        If a caller already owns a transaction (common in tests and maintenance commands), reuse it
+        without committing the caller's work.
+        """
+        self._lock.acquire()
+        started = not self.in_transaction
+        try:
+            if started:
+                super().execute("BEGIN")
+            yield self
+            if started:
+                super().commit()
+        except BaseException:
+            if started:
+                super().rollback()
+            raise
         finally:
             self._lock.release()
 

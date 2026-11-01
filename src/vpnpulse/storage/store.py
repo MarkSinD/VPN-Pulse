@@ -20,8 +20,10 @@ import hashlib
 import hmac
 import base64
 import json
+import ipaddress
 import secrets
 import sqlite3
+import unicodedata
 import uuid
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
@@ -52,6 +54,38 @@ def _dt(value: str | None) -> datetime | None:
 
 def _sha(value: str) -> bytes:
     return hashlib.sha256(value.encode()).digest()
+
+
+def _peer_record_id(server_id: str, peer_id: str) -> str:
+    return hashlib.sha256(f"{server_id}:{peer_id}".encode()).hexdigest()[:32]
+
+
+def _directory_text(*values: object) -> str:
+    """Stable, locale-neutral search key shared by writes and directory queries."""
+    parts = []
+    for value in values:
+        if value is None:
+            continue
+        normalized = unicodedata.normalize("NFKC", str(value)).casefold().replace("@", " ")
+        parts.extend(normalized.split())
+    return " ".join(parts)
+
+
+def _address_sort_key(allowed_ips: list[str]) -> str:
+    if not allowed_ips:
+        return "9:"
+    try:
+        address = ipaddress.ip_interface(str(allowed_ips[0])).ip
+        width = 8 if address.version == 4 else 32
+        return f"{address.version}:{int(address):0{width}x}"
+    except ValueError:
+        return "9:" + _directory_text(allowed_ips[0])
+
+
+def _unique_conflict(error: sqlite3.IntegrityError, *columns: str) -> bool:
+    """True only for the expected UNIQUE collision; never hide FK/CHECK corruption."""
+    message = str(error).lower()
+    return "unique constraint failed" in message and all(column.lower() in message for column in columns)
 
 
 def sync_servers(connection: sqlite3.Connection, config: dict, now: datetime | None = None) -> None:
@@ -114,6 +148,9 @@ class SqliteStore:
         monitoring = self.config.get("monitoring") or {}
         self.freshness = timedelta(seconds=monitoring.get("freshness_seconds", 180))
         self.analytics = SqliteAnalyticsRepository(analytics_schema, connection, retention_days=self.retention["analytics_raw_days"])
+        if (self.config.get("access") or {}).get("member_registry_enabled") is True:
+            self._backfill_support_ids()
+        self._backfill_directory_keys()
 
     # ---------- sessions ----------
     @staticmethod
@@ -123,6 +160,81 @@ class SqliteStore:
 
     def _member_hash(self, telegram_user_id: int) -> bytes:
         return hmac.new(self.pepper.encode(), str(telegram_user_id).encode(), hashlib.sha256).digest()
+
+    @staticmethod
+    def _support_id_candidate(member_id: str, length: int) -> str:
+        digest = hashlib.sha256(("vpn-pulse-support:" + member_id).encode()).digest()
+        return base64.b32encode(digest).decode().rstrip("=")[:length]
+
+    def _ensure_support_id(self, member_id: str) -> str:
+        existing = self.db.execute("SELECT support_id FROM members WHERE id=?", (member_id,)).fetchone()
+        if existing and existing[0]:
+            self._refresh_member_directory_keys(member_id)
+            return existing[0]
+        for length in range(6, 13):
+            candidate = self._support_id_candidate(member_id, length)
+            try:
+                changed = self.db.execute(
+                    "UPDATE members SET support_id=? WHERE id=? AND support_id IS NULL", (candidate, member_id)
+                ).rowcount
+            except sqlite3.IntegrityError as error:
+                if _unique_conflict(error, "members.support_id"):
+                    continue
+                raise
+            if changed or self.db.execute("SELECT support_id FROM members WHERE id=?", (member_id,)).fetchone()[0]:
+                support_id = self.db.execute("SELECT support_id FROM members WHERE id=?", (member_id,)).fetchone()[0]
+                self._refresh_member_directory_keys(member_id)
+                return support_id
+        raise RuntimeError("support id collision")
+
+    def _refresh_member_directory_keys(self, member_id: str) -> None:
+        try:
+            row = self.db.execute(
+                "SELECT display_name,username,support_id FROM members WHERE id=?", (member_id,)
+            ).fetchone()
+            if not row:
+                return
+            name_key = _directory_text(row[0] or row[1] or row[2] or member_id)
+            search_key = _directory_text(row[0], row[1], row[2], member_id)
+            self.db.execute(
+                "UPDATE members SET search_text_norm=?,name_sort_key=? WHERE id=? "
+                "AND (search_text_norm<>? OR name_sort_key<>?)",
+                (search_key, name_key, member_id, search_key, name_key),
+            )
+        except sqlite3.OperationalError as error:
+            if "search_text_norm" not in str(error) and "name_sort_key" not in str(error):
+                raise
+
+    def _backfill_directory_keys(self) -> None:
+        """Populate additive schema-12 sort/search keys after migration or upgrade."""
+        try:
+            with self.db:
+                for (member_id,) in self.db.execute("SELECT id FROM members").fetchall():
+                    self._refresh_member_directory_keys(member_id)
+                for peer_id, fingerprint, label, allowed_json in self.db.execute(
+                    "SELECT id,fingerprint,client_label,allowed_ips_json FROM vpn_peer_inventory"
+                ).fetchall():
+                    allowed = json.loads(allowed_json or "[]")
+                    search_key = _directory_text(fingerprint, label, *allowed)
+                    address_key = _address_sort_key(allowed)
+                    self.db.execute(
+                        "UPDATE vpn_peer_inventory SET search_text_norm=?,address_sort_key=? WHERE id=? "
+                        "AND (search_text_norm<>? OR address_sort_key<>?)",
+                        (search_key, address_key, peer_id, search_key, address_key),
+                    )
+        except sqlite3.OperationalError as error:
+            if "search_text_norm" not in str(error) and "address_sort_key" not in str(error):
+                raise
+
+    def _backfill_support_ids(self) -> None:
+        try:
+            with self.db:
+                for (member_id,) in self.db.execute("SELECT id FROM members WHERE support_id IS NULL").fetchall():
+                    self._ensure_support_id(member_id)
+        except sqlite3.OperationalError as error:
+            # A caller constructing the store before migrations remains a clear migration error elsewhere.
+            if "support_id" not in str(error):
+                raise
 
     def upsert_member(self, identity: Identity, now: datetime | None = None, *, source: str = "session") -> str:
         if self.identity_cipher is None:
@@ -152,8 +264,9 @@ class SqliteStore:
                     "INSERT INTO membership_events VALUES (?, ?, ?, ?, 'active', NULL, ?, ?)",
                     (str(uuid.uuid4()), member_id, source, previous, _iso(now), _iso(now)),
                 )
-            self.db.execute("UPDATE access_lifecycle_jobs SET state='cancelled',updated_at=? WHERE member_id=? AND state='pending'",
+            self.db.execute("UPDATE access_lifecycle_jobs SET state='cancelled',updated_at=? WHERE member_id=? AND state IN ('pending','failed')",
                             (_iso(now), member_id))
+            self._ensure_support_id(member_id)
         return member_id
 
     def record_membership(
@@ -204,7 +317,7 @@ class SqliteStore:
                     (str(uuid.uuid4()), member_id, source, previous, state, external_event_id, _iso(now), _iso(now)),
                 )
             if state == "active":
-                self.db.execute("UPDATE access_lifecycle_jobs SET state='cancelled',updated_at=? WHERE member_id=? AND state='pending'",
+                self.db.execute("UPDATE access_lifecycle_jobs SET state='cancelled',updated_at=? WHERE member_id=? AND state IN ('pending','failed')",
                                 (_iso(now), member_id))
             elif state in {"left", "banned"} and previous != state:
                 grace = 0 if state == "banned" else int((self.config.get("access") or {}).get("leave_grace_hours", 24))
@@ -213,7 +326,70 @@ class SqliteStore:
                     "INSERT OR IGNORE INTO access_lifecycle_jobs(id,member_id,kind,due_at,state,created_at,updated_at) VALUES (?,?,'revoke_all',?,'pending',?,?)",
                     (str(uuid.uuid4()), member_id, _iso(due), _iso(now), _iso(now)),
                 )
+            self._ensure_support_id(member_id)
         return member_id
+
+    def record_bot_contact(
+        self, identity: Identity, *, state: str = "ready", source: str = "bot_start",
+        now: datetime | None = None,
+    ) -> str:
+        """Record the private messaging channel without changing group membership."""
+        if state not in {"unknown", "ready", "blocked"}:
+            raise ValueError("invalid bot contact state")
+        if source not in {"unknown", "bot_start", "write_access", "delivery_success", "delivery_failure", "admin_import"}:
+            raise ValueError("invalid bot contact source")
+        if self.identity_cipher is None:
+            raise RuntimeError("member registry requires a separate identity encryption key")
+        now = now or self.now()
+        lookup = self._member_hash(identity.telegram_user_id)
+        row = self.db.execute("SELECT id FROM members WHERE telegram_user_hash=?", (lookup,)).fetchone()
+        member_id = row[0] if row else str(uuid.uuid4())
+        ciphertext = self.identity_cipher.encrypt(str(identity.telegram_user_id).encode())
+        with self.db:
+            self.db.execute(
+                """INSERT INTO members(id,telegram_id_ciphertext,telegram_user_hash,display_name,username,
+                       membership_state,first_seen_at,last_seen_at,updated_at)
+                   VALUES (?,?,?,?,?,'unknown',?,?,?)
+                   ON CONFLICT(telegram_user_hash) DO UPDATE SET
+                     telegram_id_ciphertext=excluded.telegram_id_ciphertext,
+                     display_name=COALESCE(excluded.display_name,members.display_name),
+                     username=COALESCE(excluded.username,members.username),
+                     last_seen_at=excluded.last_seen_at,updated_at=excluded.updated_at""",
+                (member_id, ciphertext, lookup, identity.display_name, identity.username,
+                 _iso(now), _iso(now), _iso(now)),
+            )
+            self._ensure_support_id(member_id)
+            self.db.execute(
+                """INSERT INTO member_channels(member_id,bot_state,source,checked_at,updated_at)
+                   VALUES (?,?,?,?,?)
+                   ON CONFLICT(member_id) DO UPDATE SET bot_state=excluded.bot_state,
+                     source=excluded.source,checked_at=excluded.checked_at,updated_at=excluded.updated_at""",
+                (member_id, state, source, _iso(now), _iso(now)),
+            )
+        return member_id
+
+    def set_bot_contact_state(
+        self, member_id: str, state: str, *, source: str, now: datetime | None = None,
+    ) -> None:
+        if state not in {"unknown", "ready", "blocked"}:
+            raise ValueError("invalid bot contact state")
+        now = now or self.now()
+        with self.db:
+            self.db.execute(
+                """INSERT INTO member_channels(member_id,bot_state,source,checked_at,updated_at)
+                   VALUES (?,?,?,?,?) ON CONFLICT(member_id) DO UPDATE SET
+                     bot_state=excluded.bot_state,source=excluded.source,
+                     checked_at=excluded.checked_at,updated_at=excluded.updated_at""",
+                (member_id, state, source, _iso(now), _iso(now)),
+            )
+
+    def bot_contact(self, member_id: str) -> dict:
+        row = self.db.execute(
+            "SELECT bot_state,source,checked_at FROM member_channels WHERE member_id=?", (member_id,)
+        ).fetchone()
+        return {"state": row[0], "source": row[1], "checked_at": row[2]} if row else {
+            "state": "unknown", "source": "unknown", "checked_at": None,
+        }
 
     def telegram_id_for_member(self, member_id: str) -> int | None:
         if self.identity_cipher is None:
@@ -241,12 +417,27 @@ class SqliteStore:
         if (self.config.get("access") or {}).get("member_registry_enabled") is True:
             member_id = self.upsert_member(identity, now)
             identity = Identity(identity.telegram_user_id, identity.role, member_id, identity.display_name, identity.username)
+            self.grant_membership_access(member_id, now=now)
         with self.db:
             self.db.execute(
                 "INSERT INTO web_sessions(id_hash, role, telegram_user_hash, created_at, expires_at, last_membership_check_at, revoked_at, member_id) VALUES (?, ?, ?, ?, ?, ?, NULL, ?)",
                 (_sha(token), identity.role, self._member_hash(identity.telegram_user_id), _iso(now), _iso(expires), _iso(now), member_id),
             )
         return Session(token, identity, expires)
+
+    def grant_membership_access(self, member_id: str, *, now: datetime | None = None) -> list[dict]:
+        """Idempotently grant every self-service server when group membership is the policy."""
+        access = self.config.get("access") or {}
+        if access.get("auto_grant_members") is not True or access.get("grants_enabled") is not True:
+            return []
+        grants = []
+        for server in self.config.get("servers", []):
+            server_access = server.get("access") or {}
+            if server.get("enabled", True) is False or server_access.get("issuance_enabled") is not True or server_access.get("maintenance") is True:
+                continue
+            grants.append(self.grant_access(member_id, server["id"], actor="telegram_group_membership",
+                                            reason="telegram_group_membership", now=now))
+        return grants
 
     def get_session(self, token: str | None, now: datetime | None = None) -> Session | None:
         if not token:
@@ -295,19 +486,41 @@ class SqliteStore:
             (member_id, server_id),
         ).fetchone()
         if existing:
+            if existing[1] == "active":
+                # A previous manual request must not stay pending after membership auto-grant
+                # confirms that access is already active.
+                with self.db:
+                    self.db.execute(
+                        "UPDATE access_requests SET state='approved', decided_at=?, decided_by_hash=? "
+                        "WHERE member_id=? AND state='pending'",
+                        (_iso(now), _sha(f"{self.pepper}:{actor}"), member_id),
+                    )
             return {"id": existing[0], "state": existing[1], "valid_until": existing[2]}
         grant_id = str(uuid.uuid4())
-        with self.db:
-            self.db.execute(
-                """INSERT INTO access_grants(id, member_id, server_id, state, reason, valid_until,
-                   granted_by_hash, created_at, updated_at, revoked_at)
-                   VALUES (?, ?, ?, 'active', ?, ?, ?, ?, ?, NULL)""",
-                (grant_id, member_id, server_id, reason[:240], _iso(valid_until), _sha(f"{self.pepper}:{actor}"), _iso(now), _iso(now)),
-            )
-            self.db.execute(
-                "UPDATE access_requests SET state='approved', decided_at=?, decided_by_hash=? WHERE member_id=? AND state='pending'",
-                (_iso(now), _sha(f"{self.pepper}:{actor}"), member_id),
-            )
+        try:
+            with self.db:
+                self.db.execute(
+                    """INSERT INTO access_grants(id, member_id, server_id, state, reason, valid_until,
+                       granted_by_hash, created_at, updated_at, revoked_at)
+                       VALUES (?, ?, ?, 'active', ?, ?, ?, ?, ?, NULL)""",
+                    (grant_id, member_id, server_id, reason[:240], _iso(valid_until), _sha(f"{self.pepper}:{actor}"), _iso(now), _iso(now)),
+                )
+                self.db.execute(
+                    "UPDATE access_requests SET state='approved', decided_at=?, decided_by_hash=? WHERE member_id=? AND state='pending'",
+                    (_iso(now), _sha(f"{self.pepper}:{actor}"), member_id),
+                )
+        except sqlite3.IntegrityError as error:
+            # Two session requests can auto-grant the same new member at the same time.
+            # The partial unique index is the final arbiter; return the winner idempotently.
+            if not _unique_conflict(error, "access_grants.member_id", "access_grants.server_id"):
+                raise
+            existing = self.db.execute(
+                "SELECT id,state,valid_until FROM access_grants WHERE member_id=? AND server_id=? "
+                "AND state IN ('active','suspended')", (member_id, server_id),
+            ).fetchone()
+            if not existing:
+                raise
+            return {"id": existing[0], "state": existing[1], "valid_until": existing[2]}
         return {"id": grant_id, "state": "active", "valid_until": _iso(valid_until)}
 
     def set_grant_state(self, grant_id: str, state: str, *, now: datetime | None = None) -> bool:
@@ -346,17 +559,53 @@ class SqliteStore:
         ).fetchone()
         return {"id": row[0], "state": row[1], "created_at": row[2]} if row else None
 
+    def member_label(self, member_id: str) -> dict | None:
+        row = self.db.execute(
+            "SELECT display_name,username,support_id FROM members WHERE id=?", (member_id,)
+        ).fetchone()
+        return {"display_name": row[0], "username": row[1], "support_id": row[2]} if row else None
+
+    def deny_access_request(self, request_id: str, *, actor: str, now: datetime | None = None) -> bool:
+        now = now or self.now()
+        with self.db:
+            changed = self.db.execute(
+                "UPDATE access_requests SET state='denied',decided_at=?,decided_by_hash=? WHERE id=? AND state='pending'",
+                (_iso(now), _sha(f"{self.pepper}:{actor}"), request_id),
+            ).rowcount
+        return changed == 1
+
     def member_coverage(self) -> dict:
         rows = dict(self.db.execute("SELECT membership_state, count(*) FROM members GROUP BY membership_state").fetchall())
-        return {"known": sum(rows.values()), "active": rows.get("active", 0), "left": rows.get("left", 0),
-                "banned": rows.get("banned", 0), "unknown": rows.get("unknown", 0)}
+        known = sum(rows.values())
+        snapshot = self.db.execute(
+            "SELECT group_member_count,checked_at FROM registry_coverage_snapshots WHERE id=1"
+        ).fetchone()
+        return {"known": known, "active": rows.get("active", 0), "left": rows.get("left", 0),
+                "banned": rows.get("banned", 0), "unknown": rows.get("unknown", 0),
+                "known_total": known, "known_active": rows.get("active", 0),
+                "known_stale": rows.get("left", 0) + rows.get("banned", 0) + rows.get("unknown", 0),
+                "group_member_count_estimate": snapshot[0] if snapshot else None,
+                "group_count_checked_at": snapshot[1] if snapshot else None}
+
+    def record_member_coverage_snapshot(self, group_member_count: int, *, now: datetime | None = None) -> None:
+        now = now or self.now()
+        with self.db:
+            self.db.execute(
+                """INSERT INTO registry_coverage_snapshots(id,group_member_count,checked_at) VALUES (1,?,?)
+                   ON CONFLICT(id) DO UPDATE SET group_member_count=excluded.group_member_count,
+                     checked_at=excluded.checked_at""",
+                (max(0, int(group_member_count)), _iso(now)),
+            )
 
     def list_members(self) -> list[dict]:
         items = [
-            {"id": row[0], "display_name": row[1], "username": row[2], "membership_state": row[3],
-             "first_seen_at": row[4], "last_seen_at": row[5], "grants": [], "access_request": None}
+            {"id": row[0], "support_id": row[1], "display_name": row[2], "username": row[3],
+             "membership_state": row[4], "first_seen_at": row[5], "last_seen_at": row[6],
+             "bot_contact": {"state": "unknown", "source": "unknown", "checked_at": None},
+             "grants": [], "profiles": [], "access_request": None}
             for row in self.db.execute(
-                "SELECT id, display_name, username, membership_state, first_seen_at, last_seen_at FROM members ORDER BY COALESCE(display_name, username, id)"
+                "SELECT id,support_id,display_name,username,membership_state,first_seen_at,last_seen_at "
+                "FROM members ORDER BY COALESCE(display_name,username,id)"
             ).fetchall()
         ]
         by_id = {item["id"]: item for item in items}
@@ -367,11 +616,291 @@ class SqliteStore:
                 by_id[row[1]]["grants"].append({"id": row[0], "server_id": row[2], "state": row[3],
                                                  "valid_until": row[4], "reason": row[5]})
         for row in self.db.execute(
+            "SELECT id,member_id,server_id,address,state,created_at,first_handshake_at,delivery_state,connection_state,delivery_updated_at FROM vpn_profiles "
+            "WHERE state NOT IN ('revoked','failed') ORDER BY created_at DESC"
+        ).fetchall():
+            if row[1] in by_id:
+                by_id[row[1]]["profiles"].append({"id": row[0], "server_id": row[2], "address": row[3],
+                                                   "state": row[4], "created_at": row[5],
+                                                   "first_handshake_at": row[6], "delivery_state": row[7],
+                                                   "connection_state": row[8], "delivery_updated_at": row[9],
+                                                   "recovery_action": self._recovery_action(row[4], row[7], row[8])})
+        for row in self.db.execute(
+            "SELECT member_id,bot_state,source,checked_at FROM member_channels"
+        ).fetchall():
+            if row[0] in by_id:
+                by_id[row[0]]["bot_contact"] = {"state": row[1], "source": row[2], "checked_at": row[3]}
+        for row in self.db.execute(
             "SELECT member_id,id,state,created_at FROM access_requests WHERE state='pending' ORDER BY created_at"
         ).fetchall():
             if row[0] in by_id:
                 by_id[row[0]]["access_request"] = {"id": row[1], "state": row[2], "created_at": row[3]}
         return items
+
+    # ---------- administrator peer inventory ----------
+    def sync_peer_inventory(self, server_id: str, observed: dict, *, now: datetime | None = None) -> dict:
+        """Mirror a safe provisioner inspection and record reset-safe traffic deltas.
+
+        Missing peers are retained for investigation. Unknown peers are never revoked here.
+        """
+        now = now or self.now()
+        persistent = {str(p.get("peer_id")): dict(p) for p in observed.get("persistent_peers") or []
+                      if p.get("peer_id")}
+        live = {str(p.get("peer_id")): dict(p) for p in observed.get("live_peers") or []
+                if p.get("peer_id")}
+        # Older provisioners expose only a short fingerprint. Keep reconciliation compatible,
+        # but do not invent a durable identity suitable for manual linking.
+        if not persistent and not live:
+            for short in observed.get("fingerprints") or []:
+                persistent[f"legacy-short:{short}"] = {"fingerprint": short, "allowed_ips": []}
+            for peer in observed.get("live_peers") or []:
+                short = str(peer.get("fingerprint") or "")
+                if short:
+                    live[f"legacy-short:{short}"] = dict(peer)
+        seen = set(persistent) | set(live)
+        profiles: dict[str, tuple] = {}
+        for row in self.db.execute(
+            "SELECT id,member_id,public_key,state FROM vpn_profiles WHERE server_id=? AND state NOT IN ('revoked','failed')",
+            (server_id,),
+        ).fetchall():
+            profiles[hashlib.sha256(row[2].encode()).hexdigest()] = row
+        inserted = updated = resets = samples = 0
+        with self.db:
+            for identifier in sorted(seen):
+                base, current = persistent.get(identifier, {}), live.get(identifier, {})
+                fingerprint_short = str(current.get("fingerprint") or base.get("fingerprint") or identifier[-12:])[:64]
+                allowed_ips = current.get("allowed_ips") or base.get("allowed_ips") or []
+                allowed_ips = [str(value)[:128] for value in allowed_ips if value]
+                profile = profiles.get(identifier)
+                source = "managed" if profile else "legacy"
+                record_id = _peer_record_id(server_id, identifier)
+                before = self.db.execute(
+                    "SELECT rx_bytes,tx_bytes,counter_epoch FROM vpn_peer_inventory WHERE id=?", (record_id,)
+                ).fetchone()
+                handshake = current.get("latest_handshake")
+                handshake_at = (_iso(datetime.fromtimestamp(handshake, UTC))
+                                if isinstance(handshake, int) and handshake > 0 else None)
+                rx = current.get("rx_bytes") if isinstance(current.get("rx_bytes"), int) else None
+                tx = current.get("tx_bytes") if isinstance(current.get("tx_bytes"), int) else None
+                epoch = int(before[2]) if before else 0
+                rx_delta = tx_delta = 0
+                reset = 0
+                if rx is not None and tx is not None and before and before[0] is not None and before[1] is not None:
+                    if rx >= before[0] and tx >= before[1]:
+                        rx_delta, tx_delta = rx - before[0], tx - before[1]
+                    else:
+                        epoch += 1
+                        reset = 1
+                        resets += 1
+                        # The current counters belong to the new interface epoch.
+                        rx_delta, tx_delta = rx, tx
+                self.db.execute(
+                    """INSERT INTO vpn_peer_inventory(
+                         id,server_id,peer_id,fingerprint,allowed_ips_json,client_label,source,state,
+                         profile_id,first_seen_at,last_seen_at,missing_since,latest_handshake_at,
+                         rx_bytes,tx_bytes,counter_epoch,search_text_norm,address_sort_key)
+                       VALUES (?,?,?,?,?,?,?,'present',?,?,?,NULL,?,?,?,?,?,?)
+                       ON CONFLICT(server_id,peer_id) DO UPDATE SET
+                         fingerprint=excluded.fingerprint,allowed_ips_json=excluded.allowed_ips_json,
+                         client_label=COALESCE(excluded.client_label,vpn_peer_inventory.client_label),
+                         source=excluded.source,state='present',profile_id=excluded.profile_id,
+                         last_seen_at=excluded.last_seen_at,missing_since=NULL,
+                         latest_handshake_at=COALESCE(excluded.latest_handshake_at,vpn_peer_inventory.latest_handshake_at),
+                         rx_bytes=COALESCE(excluded.rx_bytes,vpn_peer_inventory.rx_bytes),
+                         tx_bytes=COALESCE(excluded.tx_bytes,vpn_peer_inventory.tx_bytes),
+                         counter_epoch=excluded.counter_epoch,
+                         search_text_norm=excluded.search_text_norm,address_sort_key=excluded.address_sort_key""",
+                    (record_id, server_id, identifier, fingerprint_short,
+                     json.dumps(allowed_ips, separators=(",", ":")), base.get("client_label"), source,
+                     profile[0] if profile else None, _iso(now), _iso(now), handshake_at, rx, tx, epoch,
+                     _directory_text(fingerprint_short, base.get("client_label"), *allowed_ips),
+                     _address_sort_key(allowed_ips)),
+                )
+                inserted += 0 if before else 1
+                updated += 1 if before else 0
+                if rx is not None and tx is not None:
+                    cursor = self.db.execute(
+                        "INSERT OR IGNORE INTO vpn_peer_usage_samples VALUES (?,?,?,?,?,?,?)",
+                        (record_id, _iso(now), rx, tx, rx_delta, tx_delta, epoch),
+                    )
+                    if cursor.rowcount:
+                        samples += 1
+                        self.db.execute(
+                            """INSERT INTO vpn_peer_usage_daily(peer_record_id,day,rx_bytes,tx_bytes,samples,reset_count)
+                               VALUES (?,?,?,?,1,?)
+                               ON CONFLICT(peer_record_id,day) DO UPDATE SET
+                                 rx_bytes=rx_bytes+excluded.rx_bytes,tx_bytes=tx_bytes+excluded.tx_bytes,
+                                 samples=samples+1,reset_count=reset_count+excluded.reset_count""",
+                            (record_id, now.astimezone(UTC).date().isoformat(), rx_delta, tx_delta, reset),
+                        )
+                if profile:
+                    active = self.db.execute(
+                        "SELECT id,member_id,method FROM vpn_peer_assignments WHERE peer_record_id=? AND unassigned_at IS NULL",
+                        (record_id,),
+                    ).fetchone()
+                    if not active or active[1] != profile[1] or active[2] != "managed":
+                        self.db.execute(
+                            "UPDATE vpn_peer_assignments SET unassigned_at=? WHERE peer_record_id=? AND unassigned_at IS NULL",
+                            (_iso(now), record_id),
+                        )
+                        self.db.execute(
+                            "INSERT INTO vpn_peer_assignments VALUES (?,?,?,?,?,?,?,NULL)",
+                            (str(uuid.uuid4()), record_id, profile[1], "primary", "managed", None, _iso(now)),
+                        )
+            if seen:
+                placeholders = ",".join("?" for _ in seen)
+                self.db.execute(
+                    f"""UPDATE vpn_peer_inventory SET state='missing',missing_since=COALESCE(missing_since,?)
+                        WHERE server_id=? AND state='present' AND peer_id NOT IN ({placeholders})""",
+                    (_iso(now), server_id, *sorted(seen)),
+                )
+            else:
+                self.db.execute(
+                    "UPDATE vpn_peer_inventory SET state='missing',missing_since=COALESCE(missing_since,?) WHERE server_id=? AND state='present'",
+                    (_iso(now), server_id),
+                )
+        return {"seen": len(seen), "inserted": inserted, "updated": updated,
+                "samples": samples, "counter_resets": resets}
+
+    def list_peer_inventory(self, *, query: str | None = None, state: str | None = None,
+                            server_id: str | None = None, assignment: str | None = None,
+                            limit: int = 100, offset: int = 0, now: datetime | None = None) -> dict:
+        now = now or self.now()
+        since = (now.astimezone(UTC).date() - timedelta(days=29)).isoformat()
+        rows = self.db.execute(
+            """SELECT p.id,p.server_id,p.fingerprint,p.allowed_ips_json,p.client_label,p.source,p.state,
+                      p.profile_id,p.first_seen_at,p.last_seen_at,p.missing_since,p.latest_handshake_at,
+                      a.member_id,a.role,a.method,m.display_name,m.username,m.support_id,
+                      COALESCE(SUM(u.rx_bytes+u.tx_bytes),0),COUNT(DISTINCT u.day),MIN(u.day)
+               FROM vpn_peer_inventory p
+               LEFT JOIN vpn_peer_assignments a ON a.peer_record_id=p.id AND a.unassigned_at IS NULL
+               LEFT JOIN members m ON m.id=a.member_id
+               LEFT JOIN vpn_peer_usage_daily u ON u.peer_record_id=p.id AND u.day>=?
+               GROUP BY p.id ORDER BY p.server_id,p.fingerprint""", (since,)
+        ).fetchall()
+        items = []
+        for row in rows:
+            item = {"id": row[0], "server_id": row[1], "fingerprint": row[2],
+                    "allowed_ips": json.loads(row[3] or "[]"), "client_label": row[4],
+                    "source": row[5], "state": row[6], "profile_id": row[7],
+                    "first_seen_at": row[8], "last_seen_at": row[9], "missing_since": row[10],
+                    "latest_handshake_at": row[11], "member_id": row[12],
+                    "assignment_role": row[13], "assignment_method": row[14],
+                    "member_display_name": row[15], "member_username": row[16],
+                    "member_support_id": row[17], "usage_30d_bytes": row[18] if row[19] else None,
+                    "usage_observed_days": row[19], "usage_period_start": row[20],
+                    "usage_state": "ready" if row[19] else "collecting"}
+            items.append(item)
+        if query:
+            needle = query.casefold().strip()
+            items = [item for item in items if needle in " ".join(str(value or "") for value in (
+                item["fingerprint"], item["client_label"], *item["allowed_ips"],
+                item["member_display_name"], item["member_username"], item["member_support_id"]
+            )).casefold()]
+        if state:
+            items = [item for item in items if item["state"] == state]
+        if server_id:
+            items = [item for item in items if item["server_id"] == server_id]
+        if assignment == "linked":
+            items = [item for item in items if item["member_id"]]
+        elif assignment == "unlinked":
+            items = [item for item in items if not item["member_id"]]
+        total = len(items)
+        return {"items": items[offset:offset + limit], "total": total,
+                "next_cursor": str(offset + limit) if offset + limit < total else None}
+
+    def peer_detail(self, peer_record_id: str, *, now: datetime | None = None) -> dict | None:
+        page = self.list_peer_inventory(limit=10000, now=now)
+        peer = next((item for item in page["items"] if item["id"] == peer_record_id), None)
+        if peer is None:
+            return None
+        usage = self.db.execute(
+            "SELECT day,rx_bytes,tx_bytes,samples,reset_count FROM vpn_peer_usage_daily WHERE peer_record_id=? ORDER BY day DESC LIMIT 90",
+            (peer_record_id,),
+        ).fetchall()
+        return {**peer, "usage": [{"day": row[0], "rx_bytes": row[1], "tx_bytes": row[2],
+                                    "samples": row[3], "reset_count": row[4]} for row in usage]}
+
+    def assign_peer(self, peer_record_id: str, member_id: str, *, actor: str,
+                    role: str = "legacy", now: datetime | None = None) -> dict:
+        now = now or self.now()
+        if role not in {"primary", "reserve", "legacy"}:
+            raise ValueError("invalid assignment role")
+        peer = self.db.execute("SELECT source FROM vpn_peer_inventory WHERE id=?", (peer_record_id,)).fetchone()
+        if not peer:
+            raise LookupError("peer not found")
+        if not self.db.execute("SELECT 1 FROM members WHERE id=?", (member_id,)).fetchone():
+            raise LookupError("member not found")
+        current = self.db.execute(
+            "SELECT id,member_id,method FROM vpn_peer_assignments WHERE peer_record_id=? AND unassigned_at IS NULL",
+            (peer_record_id,),
+        ).fetchone()
+        if current and current[1] == member_id:
+            return {"id": current[0], "peer_id": peer_record_id, "member_id": member_id,
+                    "role": role, "method": current[2], "replayed": True}
+        if current:
+            raise ValueError("peer already assigned")
+        assignment_id = str(uuid.uuid4())
+        with self.db:
+            self.db.execute(
+                "INSERT INTO vpn_peer_assignments VALUES (?,?,?,?,?,?,?,NULL)",
+                (assignment_id, peer_record_id, member_id, role, "manual",
+                 _sha(f"{self.pepper}:{actor}"), _iso(now)),
+            )
+        return {"id": assignment_id, "peer_id": peer_record_id, "member_id": member_id,
+                "role": role, "method": "manual", "replayed": False}
+
+    def unassign_peer(self, peer_record_id: str, *, now: datetime | None = None) -> bool:
+        now = now or self.now()
+        row = self.db.execute(
+            "SELECT method FROM vpn_peer_assignments WHERE peer_record_id=? AND unassigned_at IS NULL",
+            (peer_record_id,),
+        ).fetchone()
+        if not row:
+            return False
+        if row[0] == "managed":
+            raise ValueError("managed assignment cannot be unlinked")
+        with self.db:
+            changed = self.db.execute(
+                "UPDATE vpn_peer_assignments SET unassigned_at=? WHERE peer_record_id=? AND unassigned_at IS NULL",
+                (_iso(now), peer_record_id),
+            ).rowcount
+        return changed == 1
+
+    def member_usage(self, member_id: str, *, days: int = 30, now: datetime | None = None) -> dict:
+        now = now or self.now()
+        since = (now.astimezone(UTC).date() - timedelta(days=max(0, days - 1))).isoformat()
+        rows = self.db.execute(
+            """SELECT u.day,SUM(u.rx_bytes),SUM(u.tx_bytes),SUM(u.samples)
+               FROM vpn_peer_assignments a JOIN vpn_peer_usage_daily u ON u.peer_record_id=a.peer_record_id
+               WHERE a.member_id=? AND a.unassigned_at IS NULL AND u.day>=?
+               GROUP BY u.day ORDER BY u.day""", (member_id, since)
+        ).fetchall()
+        items = [{"day": row[0], "rx_bytes": row[1], "tx_bytes": row[2]} for row in rows]
+        return {"range_days": days, "state": "ready" if rows else "collecting", "items": items,
+                "rx_bytes": sum(row[1] for row in rows) if rows else None,
+                "tx_bytes": sum(row[2] for row in rows) if rows else None,
+                "total_bytes": sum(row[1] + row[2] for row in rows) if rows else None}
+
+    def admin_dashboard_summary(self, *, now: datetime | None = None) -> dict:
+        coverage = self.member_coverage()
+        peer_counts = dict(self.db.execute("SELECT state,count(*) FROM vpn_peer_inventory GROUP BY state").fetchall())
+        unlinked = self.db.execute(
+            """SELECT count(*) FROM vpn_peer_inventory p LEFT JOIN vpn_peer_assignments a
+               ON a.peer_record_id=p.id AND a.unassigned_at IS NULL
+               WHERE p.state='present' AND a.id IS NULL"""
+        ).fetchone()[0]
+        pending = self.db.execute("SELECT count(*) FROM access_requests WHERE state='pending'").fetchone()[0]
+        traffic = self.db.execute(
+            "SELECT SUM(rx_bytes+tx_bytes),COUNT(*) FROM vpn_peer_usage_daily WHERE day>=?",
+            (((now or self.now()).astimezone(UTC).date() - timedelta(days=29)).isoformat(),),
+        ).fetchone()
+        return {"people_total": coverage["known_total"], "people_active": coverage["known_active"],
+                "pending_requests": pending, "peers_total": sum(peer_counts.values()),
+                "peers_present": peer_counts.get("present", 0), "peers_missing": peer_counts.get("missing", 0),
+                "peers_unlinked": unlinked, "attention_total": pending + unlinked + peer_counts.get("missing", 0),
+                "traffic_30d_bytes": traffic[0] if traffic[1] else None,
+                "traffic_state": "ready" if traffic[1] else "collecting"}
 
     # ---------- profile reservations (no secret material) ----------
     def reserve_profile(
@@ -408,50 +937,65 @@ class SqliteStore:
                 (server_id, _iso(now)),
             ).fetchall()
         }
-        address = next((candidate for candidate in addresses if candidate not in unavailable), None)
-        if not address:
+        candidates = [candidate for candidate in addresses if candidate not in unavailable]
+        if not candidates:
             raise ValueError("address pool exhausted")
-        profile_id, operation_id = str(uuid.uuid4()), str(uuid.uuid4())
         fp = hashlib.sha256(public_key.encode()).hexdigest()[:12]
-        try:
-            with self.db:
-                self.db.execute(
-                    "INSERT INTO vpn_profiles(id,member_id,server_id,grant_id,public_key,public_key_fingerprint,address,state,created_at,updated_at) VALUES (?,?,?,?,?,?,?,'reserved',?,?)",
-                    (profile_id, member_id, server_id, grant[0], public_key, fp, address, _iso(now), _iso(now)),
-                )
-                self.db.execute(
-                    "INSERT INTO address_leases(server_id,address,profile_id,state,leased_at) VALUES (?, ?, ?, 'leased', ?)",
-                    (server_id, address, profile_id, _iso(now)),
-                )
-                self.db.execute(
-                    "INSERT INTO profile_operations(id,idempotency_key,profile_id,operation,state,created_at,updated_at) VALUES (?, ?, ?, 'issue', 'reserved', ?, ?)",
-                    (operation_id, idempotency_key, profile_id, _iso(now), _iso(now)),
-                )
-        except sqlite3.IntegrityError:
-            current = self.db.execute(
-                "SELECT id,address,state FROM vpn_profiles WHERE member_id=? AND server_id=? AND state IN ('reserved','applied','delivered','connected','revoking','needs_review')",
-                (member_id, server_id),
-            ).fetchone()
-            if not current:
+        for address in candidates:
+            profile_id, operation_id = str(uuid.uuid4()), str(uuid.uuid4())
+            try:
+                with self.db:
+                    self.db.execute(
+                        "INSERT INTO vpn_profiles(id,member_id,server_id,grant_id,public_key,public_key_fingerprint,address,state,created_at,updated_at) VALUES (?,?,?,?,?,?,?,'reserved',?,?)",
+                        (profile_id, member_id, server_id, grant[0], public_key, fp, address, _iso(now), _iso(now)),
+                    )
+                    lease = self.db.execute(
+                        """INSERT INTO address_leases(server_id,address,profile_id,state,leased_at)
+                           VALUES (?, ?, ?, 'leased', ?)
+                           ON CONFLICT(server_id,address) DO UPDATE SET
+                             profile_id=excluded.profile_id,state='leased',leased_at=excluded.leased_at,
+                             released_at=NULL,quarantine_until=NULL
+                           WHERE address_leases.state!='leased'
+                             AND (address_leases.quarantine_until IS NULL OR address_leases.quarantine_until<=excluded.leased_at)""",
+                        (server_id, address, profile_id, _iso(now)),
+                    )
+                    if lease.rowcount != 1:
+                        raise sqlite3.IntegrityError("address lease conflict")
+                    self.db.execute(
+                        "INSERT INTO profile_operations(id,idempotency_key,profile_id,operation,state,created_at,updated_at) VALUES (?, ?, ?, 'issue', 'reserved', ?, ?)",
+                        (operation_id, idempotency_key, profile_id, _iso(now), _iso(now)),
+                    )
+                return {"profile_id": profile_id, "address": address, "profile_state": "reserved",
+                        "operation_id": operation_id, "operation_state": "reserved", "replayed": False}
+            except sqlite3.IntegrityError as error:
+                current = self.db.execute(
+                    "SELECT id,address,state FROM vpn_profiles WHERE member_id=? AND server_id=? AND state IN ('reserved','applied','delivered','connected','revoking','needs_review')",
+                    (member_id, server_id),
+                ).fetchone()
+                if current:
+                    return {"profile_id": current[0], "address": current[1], "profile_state": current[2],
+                            "operation_id": None, "operation_state": "completed", "replayed": True}
+                # Another process may have won this address after our preliminary SELECT.
+                if str(error) == "address lease conflict" or _unique_conflict(
+                    error, "address_leases.server_id", "address_leases.address"
+                ):
+                    continue
                 raise
-            return {"profile_id": current[0], "address": current[1], "profile_state": current[2],
-                    "operation_id": None, "operation_state": "completed", "replayed": True}
-        return {"profile_id": profile_id, "address": address, "profile_state": "reserved",
-                "operation_id": operation_id, "operation_state": "reserved", "replayed": False}
+        raise ValueError("address pool exhausted")
 
     def set_profile_operation(self, operation_id: str, state: str, *, error_code: str | None = None,
                               now: datetime | None = None) -> None:
         if state not in {"applying", "applied", "delivered", "completed", "failed", "needs_review"}:
             raise ValueError("invalid operation state")
         now = now or self.now()
-        profile_state = {"applied": "applied", "delivered": "delivered",
+        profile_state = {"applied": "applied", "delivered": "applied",
                          "failed": "failed", "needs_review": "needs_review"}.get(state)
         with self.db:
             self.db.execute("UPDATE profile_operations SET state=?, error_code=?, updated_at=? WHERE id=?",
                             (state, error_code, _iso(now), operation_id))
             if profile_state:
-                self.db.execute("UPDATE vpn_profiles SET state=?, updated_at=?, delivered_at=CASE WHEN ?='delivered' THEN ? ELSE delivered_at END WHERE id=(SELECT profile_id FROM profile_operations WHERE id=?)",
-                                (profile_state, _iso(now), profile_state, _iso(now), operation_id))
+                self.db.execute("UPDATE vpn_profiles SET state=?, updated_at=? WHERE id=(SELECT profile_id FROM profile_operations WHERE id=?)",
+                                (profile_state, _iso(now), operation_id))
 
     def fail_profile_issue(self, operation_id: str, *, error_code: str,
                            now: datetime | None = None, quarantine_hours: int = 24) -> None:
@@ -476,8 +1020,11 @@ class SqliteStore:
         now = now or self.now()
         with self.db:
             changed = self.db.execute(
-                "UPDATE vpn_profiles SET state='connected', first_handshake_at=COALESCE(first_handshake_at, ?), updated_at=? WHERE id=? AND state IN ('applied','delivered','connected')",
-                (_iso(handshake_at), _iso(now), profile_id),
+                """UPDATE vpn_profiles SET connection_state='confirmed',
+                     first_handshake_at=?,updated_at=?
+                   WHERE id=? AND state IN ('applied','delivered','connected')
+                     AND first_handshake_at IS NULL AND created_at<=?""",
+                (_iso(handshake_at), _iso(now), profile_id, _iso(handshake_at)),
             ).rowcount
         return changed == 1
 
@@ -498,33 +1045,246 @@ class SqliteStore:
 
     def profile_pool_status(self, server_id: str, addresses: list[str], *, now: datetime | None = None) -> dict:
         now = now or self.now()
-        unavailable = self.db.execute(
-            "SELECT count(*) FROM address_leases WHERE server_id=? AND (state='leased' OR quarantine_until>?)",
-            (server_id, _iso(now)),
-        ).fetchone()[0]
-        total = len(addresses)
+        configured = set(addresses)
+        rows = self.db.execute(
+            "SELECT address,state,quarantine_until FROM address_leases WHERE server_id=?", (server_id,)
+        ).fetchall()
+        leased = sum(1 for address, state, _ in rows if address in configured and state == "leased")
+        quarantine = sum(1 for address, state, until in rows if address in configured and state == "quarantine" and until and until > _iso(now))
+        unavailable = leased + quarantine
+        total = len(configured)
         free = max(0, total - unavailable)
         return {"total": total, "free": free, "used_or_quarantined": unavailable,
-                "exhausted": free == 0, "low": total > 0 and free / total <= 0.10}
+                "leased": leased, "quarantine": quarantine,
+                "exhausted": free == 0, "low": total > 0 and (free <= 3 or free / total <= 0.10)}
+
+    def start_profile_delivery(self, profile_id: str, *, now: datetime | None = None) -> dict:
+        now = now or self.now()
+        attempt_id, trace_id = str(uuid.uuid4()), secrets.token_hex(8)
+        with self.db:
+            profile = self.db.execute(
+                "SELECT state,delivery_state FROM vpn_profiles WHERE id=?", (profile_id,)
+            ).fetchone()
+            if not profile or profile[0] in {"revoked", "failed"}:
+                raise ValueError("profile not found")
+            if profile[1] == "succeeded":
+                raise ValueError("profile already delivered")
+            # Telegram may take several seconds to accept a document.  Serialise sends per
+            # profile so a double tap or an HTTP retry cannot deliver two copies.  A process
+            # crash deliberately leaves the result ambiguous: the safe recovery is to revoke
+            # and regenerate, never to assume that Telegram did not receive the first request.
+            pending = self.db.execute(
+                "SELECT 1 FROM profile_delivery_attempts WHERE profile_id=? AND state='pending' LIMIT 1",
+                (profile_id,),
+            ).fetchone()
+            if pending:
+                raise ValueError("profile delivery in progress")
+            try:
+                self.db.execute(
+                    """INSERT INTO profile_delivery_attempts(
+                         id,profile_id,ordinal,state,safe_code,telegram_message_id,trace_id,started_at,finished_at
+                       ) SELECT ?,?,COALESCE(MAX(ordinal),0)+1,'pending',NULL,NULL,?,?,NULL
+                           FROM profile_delivery_attempts WHERE profile_id=?""",
+                    (attempt_id, profile_id, trace_id, _iso(now), profile_id),
+                )
+            except sqlite3.IntegrityError as error:
+                # The partial unique index is the cross-process guard.  The read above gives
+                # callers a friendly error in the common case; this branch closes the race.
+                raise ValueError("profile delivery in progress") from error
+            ordinal = self.db.execute(
+                "SELECT ordinal FROM profile_delivery_attempts WHERE id=?", (attempt_id,)
+            ).fetchone()[0]
+            self.db.execute(
+                """UPDATE vpn_profiles SET
+                     delivery_state=CASE WHEN delivery_state='succeeded' THEN 'succeeded' ELSE 'pending' END,
+                     delivery_updated_at=?,updated_at=? WHERE id=?""",
+                (_iso(now), _iso(now), profile_id),
+            )
+        return {"id": attempt_id, "ordinal": ordinal, "trace_id": trace_id, "state": "pending"}
+
+    def finish_profile_delivery(
+        self, attempt_id: str, *, succeeded: bool, safe_code: str | None = None,
+        telegram_message_id: int | None = None, now: datetime | None = None,
+    ) -> bool:
+        now = now or self.now()
+        state = "succeeded" if succeeded else "failed"
+        with self.db:
+            row = self.db.execute(
+                "SELECT profile_id FROM profile_delivery_attempts WHERE id=? AND state='pending'", (attempt_id,)
+            ).fetchone()
+            if not row:
+                return False
+            self.db.execute(
+                """UPDATE profile_delivery_attempts SET state=?,safe_code=?,telegram_message_id=?,finished_at=?
+                   WHERE id=? AND state='pending'""",
+                (state, None if succeeded else (safe_code or "TELEGRAM_DELIVERY_FAILED"),
+                 telegram_message_id if succeeded else None, _iso(now), attempt_id),
+            )
+            attempt_states = [item[0] for item in self.db.execute(
+                "SELECT state FROM profile_delivery_attempts WHERE profile_id=?", (row[0],)
+            ).fetchall()]
+            aggregate = ("succeeded" if "succeeded" in attempt_states else
+                         "pending" if "pending" in attempt_states else "failed")
+            self.db.execute(
+                """UPDATE vpn_profiles SET delivery_state=?,delivery_updated_at=?,updated_at=?,
+                     delivered_at=CASE WHEN ? THEN ? ELSE delivered_at END
+                   WHERE id=?""",
+                (aggregate, _iso(now), _iso(now), 1 if succeeded else 0, _iso(now), row[0]),
+            )
+            member = self.db.execute("SELECT member_id FROM vpn_profiles WHERE id=?", (row[0],)).fetchone()
+            channel = ("ready", "delivery_success") if succeeded else (
+                ("blocked", "delivery_failure") if safe_code == "TELEGRAM_BOT_START_REQUIRED" else None
+            )
+            if member and channel:
+                self.db.execute(
+                    """INSERT INTO member_channels(member_id,bot_state,source,checked_at,updated_at)
+                       VALUES (?,?,?,?,?) ON CONFLICT(member_id) DO UPDATE SET
+                         bot_state=excluded.bot_state,source=excluded.source,
+                         checked_at=excluded.checked_at,updated_at=excluded.updated_at""",
+                    (member[0], channel[0], channel[1], _iso(now), _iso(now)),
+                )
+        return True
+
+    def profile_delivery_attempts(self, profile_id: str) -> list[dict]:
+        return [
+            {"id": row[0], "ordinal": row[1], "state": row[2], "safe_code": row[3],
+             "telegram_message_id": row[4], "trace_id": row[5], "started_at": row[6],
+             "finished_at": row[7]}
+            for row in self.db.execute(
+                """SELECT id,ordinal,state,safe_code,telegram_message_id,trace_id,started_at,finished_at
+                   FROM profile_delivery_attempts WHERE profile_id=? ORDER BY ordinal DESC""", (profile_id,)
+            ).fetchall()
+        ]
+
+    def confirm_profile_download(
+        self, member_id: str, profile_id: str, *, now: datetime | None = None,
+    ) -> bool:
+        """Record the owner's explicit confirmation that the fallback file was saved.
+
+        This stores only lifecycle metadata.  The rendered profile and its secret material remain
+        exclusively in the browser, while orphan cleanup can distinguish a saved fallback from a
+        genuinely lost one-time configuration.
+        """
+        now = now or self.now()
+        with self.db:
+            profile = self.db.execute(
+                "SELECT state,delivery_state FROM vpn_profiles WHERE id=? AND member_id=?",
+                (profile_id, member_id),
+            ).fetchone()
+            if not profile or profile[0] in {"revoked", "failed"}:
+                return False
+            if profile[1] == "succeeded":
+                return True
+            attempt_id, trace_id = str(uuid.uuid4()), secrets.token_hex(8)
+            self.db.execute(
+                """INSERT INTO profile_delivery_attempts(
+                     id,profile_id,ordinal,state,safe_code,telegram_message_id,trace_id,started_at,finished_at
+                   ) SELECT ?,?,COALESCE(MAX(ordinal),0)+1,'succeeded',NULL,NULL,?,?,?
+                       FROM profile_delivery_attempts WHERE profile_id=?""",
+                (attempt_id, profile_id, trace_id, _iso(now), _iso(now), profile_id),
+            )
+            self.db.execute(
+                """UPDATE vpn_profiles SET delivery_state='succeeded',delivery_updated_at=?,
+                     delivered_at=COALESCE(delivered_at,?),updated_at=? WHERE id=?""",
+                (_iso(now), _iso(now), _iso(now), profile_id),
+            )
+        return True
+
+    @staticmethod
+    def _recovery_action(state: str, delivery_state: str, connection_state: str) -> str:
+        if state in {"revoked", "failed"}:
+            return "none"
+        if connection_state == "confirmed":
+            return "connected"
+        if state == "needs_review":
+            return "contact_owner"
+        if state in {"reserved", "revoking"}:
+            return "wait"
+        if delivery_state == "succeeded":
+            return "check_import"
+        return "regenerate"
 
     def member_profiles(self, member_id: str) -> list[dict]:
         return [
             {"id": row[0], "server_id": row[1], "address": row[2], "state": row[3],
-             "created_at": row[4], "first_handshake_at": row[5]}
+             "created_at": row[4], "first_handshake_at": row[5], "delivery_state": row[6],
+             "delivery_updated_at": row[7], "connection_state": row[8],
+             "recovery_action": self._recovery_action(row[3], row[6], row[8])}
             for row in self.db.execute(
-                "SELECT id,server_id,address,state,created_at,first_handshake_at FROM vpn_profiles WHERE member_id=? ORDER BY created_at DESC",
+                """SELECT id,server_id,address,state,created_at,first_handshake_at,
+                          delivery_state,delivery_updated_at,connection_state
+                   FROM vpn_profiles WHERE member_id=? ORDER BY created_at DESC""",
                 (member_id,),
             ).fetchall()
         ]
 
-    def managed_profile_fingerprints(self, server_id: str) -> dict[str, str]:
+    def managed_profiles(self, server_id: str) -> dict[str, dict]:
         return {
-            row[0]: row[1]
+            row[1]: {"id": row[0], "created_at": row[2], "state": row[3]}
             for row in self.db.execute(
-                "SELECT public_key_fingerprint,state FROM vpn_profiles WHERE server_id=? AND state NOT IN ('revoked','failed')",
-                (server_id,),
+                """SELECT id,public_key_fingerprint,created_at,state FROM vpn_profiles
+                   WHERE server_id=? AND state NOT IN ('revoked','failed')""", (server_id,)
             ).fetchall()
         }
+
+    def managed_profile_fingerprints(self, server_id: str) -> dict[str, str]:
+        return {fingerprint: profile["state"] for fingerprint, profile in self.managed_profiles(server_id).items()}
+
+    def profile_invariant_violations(self) -> list[dict]:
+        violations = []
+        for row in self.db.execute(
+            """SELECT p.id,p.server_id,p.address FROM vpn_profiles p
+               LEFT JOIN address_leases l ON l.profile_id=p.id
+               WHERE p.state NOT IN ('revoked','failed') AND l.profile_id IS NULL"""
+        ).fetchall():
+            violations.append({"code": "LIVE_PROFILE_WITHOUT_LEASE", "profile_id": row[0],
+                               "server_id": row[1], "address": row[2]})
+        for row in self.db.execute(
+            """SELECT l.profile_id,l.server_id,l.address FROM address_leases l
+               LEFT JOIN vpn_profiles p ON p.id=l.profile_id
+               WHERE l.state='leased' AND (p.id IS NULL OR p.state IN ('revoked','failed'))"""
+        ).fetchall():
+            violations.append({"code": "LEASE_WITHOUT_LIVE_PROFILE", "profile_id": row[0],
+                               "server_id": row[1], "address": row[2]})
+        return violations
+
+    def orphan_profiles_due(self, *, now: datetime | None = None, older_than_minutes: int = 30,
+                            limit: int = 20) -> list[dict]:
+        """Return applied peers whose one-time config was never confirmed as delivered.
+
+        The query is deliberately read-only. Cleanup still goes through the normal idempotent
+        revoke workflow, so a crashed worker can safely select the same row again.
+        """
+        now = now or self.now()
+        cutoff = now - timedelta(minutes=max(1, older_than_minutes))
+        rows = self.db.execute(
+            """SELECT p.id,p.member_id,p.server_id,p.delivery_state,p.delivery_updated_at,p.created_at
+                 FROM vpn_profiles p
+                WHERE p.state='applied' AND p.connection_state='never'
+                  AND (
+                    p.delivery_state='none'
+                    OR (
+                      p.delivery_state='failed'
+                      AND EXISTS (
+                        SELECT 1 FROM profile_delivery_attempts a
+                         WHERE a.profile_id=p.id AND a.state='failed'
+                           AND a.safe_code='TELEGRAM_BOT_START_REQUIRED'
+                      )
+                      AND NOT EXISTS (
+                        SELECT 1 FROM profile_delivery_attempts a
+                         WHERE a.profile_id=p.id
+                           AND (a.state<>'failed' OR a.safe_code IS NULL
+                                OR a.safe_code<>'TELEGRAM_BOT_START_REQUIRED')
+                      )
+                    )
+                  )
+                  AND COALESCE(p.delivery_updated_at,p.created_at)<=?
+                ORDER BY COALESCE(p.delivery_updated_at,p.created_at),p.id LIMIT ?""",
+            (_iso(cutoff), limit),
+        ).fetchall()
+        return [{"id": row[0], "member_id": row[1], "server_id": row[2],
+                 "delivery_state": row[3], "delivery_updated_at": row[4], "created_at": row[5]}
+                for row in rows]
 
     def due_lifecycle_jobs(self, *, now: datetime | None = None, limit: int = 20) -> list[dict]:
         now = now or self.now()
@@ -779,5 +1539,13 @@ class SqliteStore:
             ).rowcount
             counts["events"] = self.db.execute("DELETE FROM events WHERE occurred_at < ?", (_iso(now - timedelta(days=self.retention["events_days"])),)).rowcount
             counts["audit"] = self.db.execute("DELETE FROM audit_entries WHERE occurred_at < ?", (_iso(now - timedelta(days=self.retention["audit_days"])),)).rowcount
+            # Raw peer counters are useful for diagnostics only; daily aggregates power the dashboard.
+            counts["peer_usage_samples"] = self.db.execute(
+                "DELETE FROM vpn_peer_usage_samples WHERE observed_at < ?", (_iso(now - timedelta(days=7)),)
+            ).rowcount
+            counts["peer_usage_daily"] = self.db.execute(
+                "DELETE FROM vpn_peer_usage_daily WHERE day < ?",
+                ((now.astimezone(UTC).date() - timedelta(days=90)).isoformat(),),
+            ).rowcount
         counts["analytics"] = self.analytics.delete_expired(now)
         return counts
