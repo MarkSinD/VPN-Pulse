@@ -18,12 +18,14 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import uuid
 from datetime import datetime, timezone
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 PUBLIC_KEY = re.compile(r"^[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]=$")
+SAFE_LABEL = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 
 
 class ProvisionerError(ValueError):
@@ -350,12 +352,123 @@ def _apply(request: dict[str, Any], config: dict[str, Any], config_path: Path,
         return {**response, **({"preshared_key": psk} if psk else {})}
 
 
+def _reality_inbound(document: dict[str, Any], tag: str) -> dict[str, Any]:
+    matches = [item for item in document.get("inbounds") or []
+               if isinstance(item, dict) and item.get("tag") == tag and item.get("protocol") == "vless"]
+    if len(matches) != 1:
+        raise ProvisionerError("reality inbound not found")
+    settings = matches[0].get("settings")
+    if not isinstance(settings, dict) or not isinstance(settings.get("clients"), list):
+        raise ProvisionerError("reality clients list not found")
+    return matches[0]
+
+
+def _fixed_command(config: dict[str, Any], name: str, *suffix: str, timeout: int = 15) -> subprocess.CompletedProcess:
+    prefix = config.get(name)
+    if not isinstance(prefix, list) or not prefix or not all(isinstance(value, str) and value for value in prefix):
+        raise ProvisionerError(f"{name} must be a fixed string array")
+    result = subprocess.run([*prefix, *suffix], capture_output=True, text=True, timeout=timeout, check=False)
+    if result.returncode != 0:
+        raise ProvisionerError(f"{name} failed")
+    return result
+
+
+def _execute_reality(request: dict[str, Any], config: dict[str, Any]) -> dict[str, Any]:
+    config_path = Path(_target_path(config, str(config["persistent_config"])))
+    tag = config.get("inbound_tag")
+    if not isinstance(tag, str) or not SAFE_LABEL.fullmatch(tag):
+        raise ProvisionerError("invalid reality inbound tag")
+    lock_path = Path(config.get("lock_file") or f"{config_path}.vpn-pulse.lock")
+    journal_path = Path(config.get("journal_file") or f"{config_path}.vpn-pulse-journal.json")
+    with _locked(lock_path):
+        journal = json.loads(journal_path.read_text(encoding="utf-8")) if journal_path.exists() else {}
+        idem = request["idempotency_key"]
+        if idem in journal:
+            return {**journal[idem], "replayed": True}
+        original = _read_target(config, str(config_path))
+        try:
+            document = json.loads(original)
+        except json.JSONDecodeError as error:
+            raise ProvisionerError("invalid Xray config") from error
+        inbound = _reality_inbound(document, tag)
+        clients = inbound["settings"]["clients"]
+        client_id = request["client_id"]
+        email = "vpnpulse-" + request["label"]
+        existing = next((item for item in clients if item.get("id") == client_id), None)
+        if any(item.get("email") == email and item.get("id") != client_id for item in clients):
+            raise ProvisionerError("reality label already exists")
+        if existing is None:
+            clients.append({"id": client_id, "email": email,
+                            "flow": str(config.get("flow") or "xtls-rprx-vision")})
+        candidate = json.dumps(document, ensure_ascii=False, indent=2) + "\n"
+        if request.get("dry_run") is True or config.get("writes_enabled") is not True:
+            return {"ok": True, "dry_run": True, "operation": "reality_issue",
+                    "credential_ref": hashlib.sha256(client_id.encode()).hexdigest()[:12],
+                    "would_change": existing is None}
+        fd, candidate_name = tempfile.mkstemp(prefix="vpn-pulse-xray-", suffix=".json")
+        try:
+            with open(fd, "w", encoding="utf-8", newline="\n") as target:
+                target.write(candidate); target.flush()
+            Path(candidate_name).chmod(0o600)
+            _fixed_command(config, "test_command", candidate_name)
+            stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+            _backup_target(config, str(config_path), stamp)
+            _write_target(config, str(config_path), candidate)
+            try:
+                _fixed_command(config, "api_add_command", candidate_name)
+            except Exception:
+                _write_target(config, str(config_path), original)
+                with contextlib.suppress(Exception):
+                    _fixed_command(config, "api_remove_command", f"-tag={tag}", email)
+                raise
+            readback = json.loads(_read_target(config, str(config_path)))
+            saved = _reality_inbound(readback, tag)["settings"]["clients"]
+            if sum(1 for item in saved if item.get("id") == client_id and item.get("email") == email) != 1:
+                raise ProvisionerError("reality persistent read-back failed")
+        finally:
+            Path(candidate_name).unlink(missing_ok=True)
+        response = {"ok": True, "operation": "reality_issue",
+                    "credential_ref": hashlib.sha256(client_id.encode()).hexdigest()[:12],
+                    "changed": existing is None}
+        journal[idem] = response
+        _atomic_write(journal_path, json.dumps(journal, sort_keys=True, separators=(",", ":")) + "\n")
+        return response
+
+
+def _inspect_reality(config: dict[str, Any]) -> dict[str, Any]:
+    """Inspect the persistent Reality client set without returning reusable UUIDs."""
+    config_path = Path(_target_path(config, str(config["persistent_config"])))
+    tag = config.get("inbound_tag")
+    if not isinstance(tag, str) or not SAFE_LABEL.fullmatch(tag):
+        raise ProvisionerError("invalid reality inbound tag")
+    lock_path = Path(config.get("lock_file") or f"{config_path}.vpn-pulse.lock")
+    with _locked(lock_path):
+        try:
+            document = json.loads(_read_target(config, str(config_path)))
+        except json.JSONDecodeError as error:
+            raise ProvisionerError("invalid Xray config") from error
+        clients = _reality_inbound(document, tag)["settings"]["clients"]
+        references = []
+        for client in clients:
+            client_id = client.get("id") if isinstance(client, dict) else None
+            if not isinstance(client_id, str):
+                raise ProvisionerError("invalid reality client in persistent config")
+            try:
+                parsed = uuid.UUID(client_id)
+            except ValueError as error:
+                raise ProvisionerError("invalid reality client in persistent config") from error
+            references.append(hashlib.sha256(str(parsed).encode()).hexdigest())
+        return {"ok": True, "operation": "inspect", "kind": "xray-reality",
+                "persistent_checked": True, "credential_refs": sorted(references),
+                "client_count": len(references)}
+
+
 def validate_request(request: dict[str, Any]) -> dict[str, Any]:
-    allowed = {"operation", "public_key", "allowed_ip", "dry_run", "idempotency_key"}
+    allowed = {"operation", "public_key", "allowed_ip", "client_id", "label", "dry_run", "idempotency_key"}
     if set(request) - allowed:
         raise ProvisionerError("unknown request field")
     operation = request.get("operation")
-    if operation not in {"inspect", "issue", "revoke"}:
+    if operation not in {"inspect", "issue", "revoke", "reality_issue"}:
         raise ProvisionerError("unsupported operation")
     if operation in {"issue", "revoke"}:
         public_key = request.get("public_key")
@@ -372,11 +485,29 @@ def validate_request(request: dict[str, Any]) -> dict[str, Any]:
             raise ProvisionerError("invalid allowed_ip") from error
         if network.prefixlen != network.max_prefixlen:
             raise ProvisionerError("allowed_ip must describe one host")
+    if operation == "reality_issue":
+        try:
+            parsed = uuid.UUID(str(request.get("client_id")), version=4)
+        except (ValueError, AttributeError) as error:
+            raise ProvisionerError("invalid reality client id") from error
+        if str(parsed) != request.get("client_id"):
+            raise ProvisionerError("invalid reality client id")
+        if not isinstance(request.get("label"), str) or not SAFE_LABEL.fullmatch(request["label"]):
+            raise ProvisionerError("invalid reality label")
+        key = request.get("idempotency_key")
+        if not isinstance(key, str) or not re.fullmatch(r"[A-Za-z0-9._:-]{1,128}", key):
+            raise ProvisionerError("invalid idempotency_key")
     return request
 
 
 def execute(request: dict[str, Any], config: dict[str, Any]) -> dict[str, Any]:
     request = validate_request(request)
+    if request["operation"] == "inspect" and config.get("kind") == "xray-reality":
+        return _inspect_reality(config)
+    if request["operation"] == "reality_issue":
+        if config.get("kind") != "xray-reality":
+            raise ProvisionerError("reality operation not enabled")
+        return _execute_reality(request, config)
     config_path = Path(config["persistent_config"])
     peers = parse_awg_config(_read_target(config, str(config_path)))
     table_count = None

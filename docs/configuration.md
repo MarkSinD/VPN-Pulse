@@ -64,6 +64,8 @@ switches together; private server parameters stay in `secrets/access-deployment.
 | `member_registry_enabled` | boolean | `false` | keep members by protected Telegram identity and list them in Admin |
 | `grants_enabled` | boolean | `false` | allow server grants and revocation |
 | `issuance_enabled` | boolean | `false` | global emergency switch for profile creation |
+| `preprovisioned_profiles_enabled` | boolean | `false` | enable admin/owner batches and durable Reality artifacts |
+| `preprovision_new_members_enabled` | boolean | `false` | after roster rollout, prepare a durable Reality artifact for newly observed active members; keep off during owner-only rollout |
 | `admin_directory_engine` | `sql_v2`, `shadow`, `python_v1` | `sql_v2` | read-only Admin query layer; `python_v1` is a temporary rollback path and never changes keys |
 | `auto_grant_members` | boolean | `false` | an active Telegram group member gets grants for every available server |
 | `address_quarantine_hours` | 1–720 | `24` | delay before a revoked profile address may be reused |
@@ -93,6 +95,29 @@ and the administrator sees the next command.
 
 Sensitive: none of these fields is secret; the hosts and key paths behind `collector_ref` live in
 the collectors map next to the secrets.
+
+### Preprovisioned Reality artifacts
+
+Release B is fail-closed behind `access.preprovisioned_profiles_enabled`. Automatic preparation for
+newly observed active members has a second circuit breaker,
+`access.preprovision_new_members_enabled`, which stays off during owner-only and confirmed-roster
+rollouts. Private paths live only in `secrets/access-deployment.json`:
+
+```json
+{
+  "artifact_store": {
+    "enabled": true,
+    "root": "/var/lib/vpn-pulse/profile-artifacts",
+    "key_file": "/etc/vpn-pulse/secrets/profile-artifacts.key"
+  }
+}
+```
+
+The key file is base64 for exactly 32 random bytes and must be `0600`; the root is `0700` and must
+not be below the web root. SQLite contains only opaque ciphertext names and integrity metadata.
+Back up the key separately from the encrypted artifacts. Owner bundles use an additional one-time
+recovery key that is returned once and never stored; decrypt them with
+`python scripts/decrypt_owner_bundle.py`.
 
 ## `monitoring`
 

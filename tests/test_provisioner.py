@@ -1,4 +1,5 @@
 import json
+import hashlib
 import sys
 
 import pytest
@@ -8,6 +9,7 @@ from vpnpulse.provisioner import ProvisionerError, execute, parse_awg_config, va
 KEY1 = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
 KEY2 = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBA="
 PSK = "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCA="
+REALITY_ID = "123e4567-e89b-42d3-a456-426614174000"
 
 
 def fixture(tmp_path, *, clients=False):
@@ -156,3 +158,72 @@ def test_failed_live_apply_restores_persistent_files(tmp_path):
                  "idempotency_key": "fail-issue", "dry_run": False}, cfg)
     assert (tmp_path / "awg0.conf").read_text(encoding="utf-8") == before_config
     assert (tmp_path / "clientsTable").read_text(encoding="utf-8") == before_table
+
+
+def reality_fixture(tmp_path, *, writes=False):
+    config_path = tmp_path / "xray.json"
+    config_path.write_text(json.dumps({"inbounds": [{"tag": "vless-reality", "protocol": "vless",
+        "port": 443, "settings": {"clients": []}}], "outbounds": [{"protocol": "freedom"}]}),
+        encoding="utf-8")
+    validate = tmp_path / "validate.py"
+    validate.write_text("import json,sys; json.load(open(sys.argv[-1],encoding='utf-8'))\n", encoding="utf-8")
+    add = tmp_path / "add.py"
+    marker = tmp_path / "live.json"
+    add.write_text("import pathlib,sys; pathlib.Path(sys.argv[1]).write_text(pathlib.Path(sys.argv[-1]).read_text())\n",
+                   encoding="utf-8")
+    remove = tmp_path / "remove.py"; remove.write_text("pass\n", encoding="utf-8")
+    return {"kind": "xray-reality", "persistent_config": str(config_path), "writes_enabled": writes,
+            "inbound_tag": "vless-reality", "flow": "xtls-rprx-vision",
+            "test_command": [sys.executable, str(validate)],
+            "api_add_command": [sys.executable, str(add), str(marker)],
+            "api_remove_command": [sys.executable, str(remove)],
+            "journal_file": str(tmp_path / "reality-journal.json")}, config_path, marker
+
+
+def test_reality_issue_validates_uuid_and_is_dry_run_by_default(tmp_path):
+    cfg, config_path, _ = reality_fixture(tmp_path)
+    request = {"operation": "reality_issue", "client_id": REALITY_ID, "label": "ABC123",
+               "idempotency_key": "r1", "dry_run": False}
+    result = execute(request, cfg)
+    assert result["dry_run"] is True and result["would_change"] is True
+    assert REALITY_ID not in config_path.read_text(encoding="utf-8")
+    with pytest.raises(ProvisionerError, match="client id"):
+        execute({**request, "client_id": "$(id)"}, cfg)
+    with pytest.raises(ProvisionerError, match="label"):
+        execute({**request, "label": "../owner"}, cfg)
+
+
+def test_reality_issue_is_atomic_live_and_idempotent(tmp_path):
+    cfg, config_path, marker = reality_fixture(tmp_path, writes=True)
+    request = {"operation": "reality_issue", "client_id": REALITY_ID, "label": "ABC123",
+               "idempotency_key": "r1", "dry_run": False}
+    result = execute(request, cfg)
+    assert result["changed"] is True and REALITY_ID not in json.dumps(result)
+    document = json.loads(config_path.read_text(encoding="utf-8"))
+    client = document["inbounds"][0]["settings"]["clients"][0]
+    assert client == {"id": REALITY_ID, "email": "vpnpulse-ABC123", "flow": "xtls-rprx-vision"}
+    assert REALITY_ID in marker.read_text(encoding="utf-8")
+    assert execute(request, cfg)["replayed"] is True
+    assert REALITY_ID not in (tmp_path / "reality-journal.json").read_text(encoding="utf-8")
+
+
+def test_reality_inspect_returns_only_one_way_credential_references(tmp_path):
+    cfg, _config_path, _marker = reality_fixture(tmp_path, writes=True)
+    request = {"operation": "reality_issue", "client_id": REALITY_ID, "label": "ABC123",
+               "idempotency_key": "r1", "dry_run": False}
+    execute(request, cfg)
+    result = execute({"operation": "inspect"}, cfg)
+    assert result["persistent_checked"] is True and result["client_count"] == 1
+    assert result["credential_refs"] == [hashlib.sha256(REALITY_ID.encode()).hexdigest()]
+    assert REALITY_ID not in json.dumps(result)
+
+
+def test_reality_live_failure_restores_persistent_config(tmp_path):
+    cfg, config_path, _ = reality_fixture(tmp_path, writes=True)
+    fail = tmp_path / "fail-reality.py"; fail.write_text("raise SystemExit(3)\n", encoding="utf-8")
+    cfg["api_add_command"] = [sys.executable, str(fail)]
+    before = config_path.read_text(encoding="utf-8")
+    with pytest.raises(ProvisionerError, match="api_add_command failed"):
+        execute({"operation": "reality_issue", "client_id": REALITY_ID, "label": "ABC123",
+                 "idempotency_key": "r1", "dry_run": False}, cfg)
+    assert config_path.read_text(encoding="utf-8") == before

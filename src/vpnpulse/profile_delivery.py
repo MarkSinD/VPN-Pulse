@@ -49,13 +49,13 @@ class TelegramProfileSender:
         except (urllib.error.URLError, OSError, ValueError):
             return {"ok": False, "safe_code": "TELEGRAM_DELIVERY_UNAVAILABLE"}
 
-    def __call__(self, telegram_user_id: int, filename: str, content: str) -> dict:
+    def __call__(self, telegram_user_id: int, filename: str, content: str | bytes) -> dict:
         boundary = "----VPNPulse" + secrets.token_hex(12)
         parts = [
             f"--{boundary}\r\nContent-Disposition: form-data; name=\"chat_id\"\r\n\r\n{telegram_user_id}\r\n".encode(),
             f"--{boundary}\r\nContent-Disposition: form-data; name=\"caption\"\r\n\r\nVPN-профиль готов. Импортируйте файл в AmneziaVPN.\r\n".encode("utf-8"),
             f"--{boundary}\r\nContent-Disposition: form-data; name=\"document\"; filename=\"{filename}\"\r\nContent-Type: application/octet-stream\r\n\r\n".encode(),
-            content.encode("utf-8"),
+            content.encode("utf-8") if isinstance(content, str) else content,
             f"\r\n--{boundary}--\r\n".encode(),
         ]
         request = urllib.request.Request(

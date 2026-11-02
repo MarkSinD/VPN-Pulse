@@ -25,11 +25,12 @@ def add_parser(commands, parents) -> None:
 
 
 def command_bot(args: argparse.Namespace, out: Output) -> int:
+    from vpnpulse.artifact_store import EncryptedArtifactStore
     from vpnpulse.bot import TelegramBot
     from vpnpulse.auth import Identity
     from vpnpulse.cli.common import contracts_dir, open_database, resolve_db
-    from vpnpulse.storage import SqliteStore
     from vpnpulse.profile_service import ProfileService, SshProvisioner
+    from vpnpulse.storage import SqliteStore
 
     if not args.quiet:
         configure_logging(logging.INFO)
@@ -91,7 +92,13 @@ def command_bot(args: argparse.Namespace, out: Output) -> int:
             if not deployment_file.exists():
                 raise CliError(f"access deployment {deployment_file}: missing")
             deployment = json.loads(deployment_file.read_text(encoding="utf-8"))
-            service = ProfileService(store, config, deployment, SshProvisioner(deployment))
+            artifact_store = None
+            artifact_cfg = deployment.get("artifact_store") or {}
+            if artifact_cfg.get("enabled") is True:
+                artifact_store = EncryptedArtifactStore.from_key_file(
+                    Path(artifact_cfg["root"]), Path(artifact_cfg["key_file"]))
+            service = ProfileService(store, config, deployment, SshProvisioner(deployment),
+                                     artifact_store=artifact_store)
             last_maintenance = 0.0
             def maintenance() -> None:
                 nonlocal last_maintenance
@@ -100,6 +107,7 @@ def command_bot(args: argparse.Namespace, out: Output) -> int:
                     return
                 last_maintenance = current
                 service.process_lifecycle_jobs()
+                service.preprovision_missing_active_members()
                 service.reconcile_all()
                 service.cleanup_orphan_profiles()
     bot = TelegramBot(token, app_url, default_language=(config.get("app") or {}).get("default_language", "ru"),

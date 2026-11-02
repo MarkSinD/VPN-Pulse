@@ -616,15 +616,20 @@ class SqliteStore:
                 by_id[row[1]]["grants"].append({"id": row[0], "server_id": row[2], "state": row[3],
                                                  "valid_until": row[4], "reason": row[5]})
         for row in self.db.execute(
-            "SELECT id,member_id,server_id,address,state,created_at,first_handshake_at,delivery_state,connection_state,delivery_updated_at FROM vpn_profiles "
+            "SELECT id,member_id,server_id,address,state,created_at,first_handshake_at,delivery_state,connection_state,delivery_updated_at,profile_kind FROM vpn_profiles "
             "WHERE state NOT IN ('revoked','failed') ORDER BY created_at DESC"
         ).fetchall():
             if row[1] in by_id:
+                artifact = self.current_profile_artifact(row[0]) if row[10] == "reality" else None
                 by_id[row[1]]["profiles"].append({"id": row[0], "server_id": row[2], "address": row[3],
                                                    "state": row[4], "created_at": row[5],
                                                    "first_handshake_at": row[6], "delivery_state": row[7],
                                                    "connection_state": row[8], "delivery_updated_at": row[9],
-                                                   "recovery_action": self._recovery_action(row[4], row[7], row[8])})
+                                                   "profile_kind": row[10],
+                                                   "artifact_state": "ready" if artifact else "none",
+                                                   "artifact_version": artifact["version"] if artifact else None,
+                                                   "artifact_updated_at": artifact["updated_at"] if artifact else None,
+                                                   "recovery_action": ("none" if artifact else self._recovery_action(row[4], row[7], row[8]))})
         for row in self.db.execute(
             "SELECT member_id,bot_state,source,checked_at FROM member_channels"
         ).fetchall():
@@ -983,6 +988,326 @@ class SqliteStore:
                 raise
         raise ValueError("address pool exhausted")
 
+    def reserve_reality_profile(
+        self, member_id: str, server_id: str, credential_ref: str, *,
+        idempotency_key: str, now: datetime | None = None,
+    ) -> dict:
+        """Reserve one durable Reality credential without storing its UUID.
+
+        ``credential_ref`` is a one-way fingerprint.  The encrypted artifact is the only durable
+        source containing the actual client credential.
+        """
+        now = now or self.now()
+        existing_op = self.db.execute(
+            """SELECT p.id,p.state,o.id,o.state,p.member_id,o.operation
+                 FROM profile_operations o JOIN vpn_profiles p ON p.id=o.profile_id
+                WHERE o.idempotency_key=?""", (idempotency_key,),
+        ).fetchone()
+        if existing_op:
+            if existing_op[4] != member_id or existing_op[5] != "issue":
+                raise ValueError("idempotency key conflict")
+            return {"profile_id": existing_op[0], "profile_state": existing_op[1],
+                    "operation_id": existing_op[2], "operation_state": existing_op[3],
+                    "replayed": True}
+        grant = self.db.execute(
+            """SELECT id FROM access_grants WHERE member_id=? AND server_id=? AND state='active'
+               AND (valid_until IS NULL OR valid_until>?)""", (member_id, server_id, _iso(now)),
+        ).fetchone()
+        if not grant:
+            raise ValueError("active grant required")
+        current = self.db.execute(
+            """SELECT id,state FROM vpn_profiles WHERE member_id=? AND server_id=?
+               AND state IN ('reserved','applied','delivered','connected','revoking','needs_review')""",
+            (member_id, server_id),
+        ).fetchone()
+        if current:
+            return {"profile_id": current[0], "profile_state": current[1],
+                    "operation_id": None, "operation_state": "completed", "replayed": True}
+        profile_id, operation_id = str(uuid.uuid4()), str(uuid.uuid4())
+        safe_public = "reality:" + credential_ref
+        try:
+            with self.db:
+                self.db.execute(
+                    """INSERT INTO vpn_profiles(
+                         id,member_id,server_id,grant_id,public_key,public_key_fingerprint,address,
+                         state,created_at,updated_at,profile_kind,credential_ref
+                       ) VALUES (?,?,?,?,?,?,?,'reserved',?,?, 'reality',?)""",
+                    (profile_id, member_id, server_id, grant[0], safe_public,
+                     credential_ref[:12], "reality", _iso(now), _iso(now), credential_ref),
+                )
+                self.db.execute(
+                    """INSERT INTO profile_operations(
+                         id,idempotency_key,profile_id,operation,state,created_at,updated_at
+                       ) VALUES (?, ?, ?, 'issue', 'reserved', ?, ?)""",
+                    (operation_id, idempotency_key, profile_id, _iso(now), _iso(now)),
+                )
+        except sqlite3.IntegrityError as error:
+            current = self.db.execute(
+                """SELECT id,state FROM vpn_profiles WHERE member_id=? AND server_id=?
+                   AND state IN ('reserved','applied','delivered','connected','revoking','needs_review')""",
+                (member_id, server_id),
+            ).fetchone()
+            if current:
+                return {"profile_id": current[0], "profile_state": current[1],
+                        "operation_id": None, "operation_state": "completed", "replayed": True}
+            raise error
+        return {"profile_id": profile_id, "profile_state": "reserved",
+                "operation_id": operation_id, "operation_state": "reserved", "replayed": False}
+
+    def add_profile_artifact(
+        self, profile_id: str, *, version: int, endpoint_revision: str, storage_key: str,
+        sha256: str, size_bytes: int, filename: str, media_type: str,
+        now: datetime | None = None,
+    ) -> str:
+        now = now or self.now()
+        artifact_id = str(uuid.uuid4())
+        with self.db:
+            self.db.execute(
+                """INSERT INTO profile_artifacts(
+                     id,profile_id,version,endpoint_revision,state,storage_key,sha256,size_bytes,
+                     filename,media_type,created_at,updated_at
+                   ) VALUES (?,?,?,?,'writing',?,?,?,?,?,?,?)""",
+                (artifact_id, profile_id, version, endpoint_revision, storage_key, sha256,
+                 size_bytes, filename[:180], media_type[:100], _iso(now), _iso(now)),
+            )
+        return artifact_id
+
+    def mark_profile_artifact_ready(self, artifact_id: str, operation_id: str | None, *,
+                                    now: datetime | None = None) -> bool:
+        now = now or self.now()
+        with self.db:
+            row = self.db.execute(
+                "SELECT profile_id FROM profile_artifacts WHERE id=? AND state='writing'", (artifact_id,),
+            ).fetchone()
+            if not row:
+                return False
+            self.db.execute(
+                "UPDATE profile_artifacts SET state='superseded',updated_at=? "
+                "WHERE profile_id=? AND state='ready' AND id<>?",
+                (_iso(now), row[0], artifact_id),
+            )
+            self.db.execute("UPDATE profile_artifacts SET state='ready',updated_at=? WHERE id=?",
+                            (_iso(now), artifact_id))
+            self.db.execute("UPDATE vpn_profiles SET state='applied',updated_at=? WHERE id=?",
+                            (_iso(now), row[0]))
+            if operation_id is not None:
+                self.db.execute(
+                    "UPDATE profile_operations SET state='applied',error_code=NULL,updated_at=? WHERE id=?",
+                    (_iso(now), operation_id),
+                )
+        return True
+
+    def current_profile_artifact(self, profile_id: str, *, member_id: str | None = None) -> dict | None:
+        parameters: list[object] = [profile_id]
+        owner = ""
+        if member_id is not None:
+            owner = " AND p.member_id=?"
+            parameters.append(member_id)
+        row = self.db.execute(
+            """SELECT a.id,a.profile_id,p.member_id,p.server_id,a.version,a.endpoint_revision,
+                      a.storage_key,a.sha256,a.size_bytes,a.filename,a.media_type,a.telegram_file_id,
+                      a.created_at,a.updated_at
+                 FROM profile_artifacts a JOIN vpn_profiles p ON p.id=a.profile_id
+                WHERE a.profile_id=? AND a.state='ready'""" + owner,
+            tuple(parameters),
+        ).fetchone()
+        if not row:
+            return None
+        keys = ("id", "profile_id", "member_id", "server_id", "version", "endpoint_revision",
+                "storage_key", "sha256", "size_bytes", "filename", "media_type",
+                "telegram_file_id", "created_at", "updated_at")
+        return dict(zip(keys, row, strict=True))
+
+    def next_profile_artifact_version(self, profile_id: str) -> int:
+        row = self.db.execute(
+            "SELECT COALESCE(max(version),0)+1 FROM profile_artifacts WHERE profile_id=?",
+            (profile_id,),
+        ).fetchone()
+        return int(row[0])
+
+    def set_artifact_telegram_file_id(self, artifact_id: str, file_id: str,
+                                      *, now: datetime | None = None) -> None:
+        now = now or self.now()
+        with self.db:
+            self.db.execute(
+                "UPDATE profile_artifacts SET telegram_file_id=?,updated_at=? WHERE id=? AND state='ready'",
+                (file_id[:512], _iso(now), artifact_id),
+            )
+
+    def create_roster_preview(self, *, actor: str, now: datetime | None = None) -> dict:
+        now = now or self.now()
+        rows = self.db.execute("SELECT id,membership_state FROM members ORDER BY id").fetchall()
+        counts = {state: 0 for state in ("active", "unknown", "left", "banned")}
+        for _, state in rows:
+            counts[state] = counts.get(state, 0) + 1
+        snapshot_id = str(uuid.uuid4())
+        with self.db:
+            self.db.execute(
+                """INSERT INTO roster_snapshots(
+                     id,state,known_active,unknown_count,left_count,banned_count,created_by,created_at
+                   ) VALUES (?,'preview',?,?,?,?,?,?)""",
+                (snapshot_id, counts["active"], counts["unknown"], counts["left"], counts["banned"],
+                 actor[:128], _iso(now)),
+            )
+            self.db.executemany(
+                """INSERT INTO roster_snapshot_members(snapshot_id,member_id,membership_state,included)
+                   VALUES (?,?,?,?)""",
+                [(snapshot_id, member_id, state, 1 if state == "active" else 0)
+                 for member_id, state in rows],
+            )
+        return {"id": snapshot_id, "state": "preview", "known_active": counts["active"],
+                "unknown": counts["unknown"], "left": counts["left"], "banned": counts["banned"],
+                "included": counts["active"]}
+
+    def confirm_roster(self, snapshot_id: str, *, now: datetime | None = None) -> dict:
+        now = now or self.now()
+        with self.db:
+            changed = self.db.execute(
+                "UPDATE roster_snapshots SET state='confirmed',confirmed_at=? WHERE id=? AND state='preview'",
+                (_iso(now), snapshot_id),
+            ).rowcount
+            if not changed:
+                row = self.db.execute("SELECT state FROM roster_snapshots WHERE id=?", (snapshot_id,)).fetchone()
+                if not row:
+                    raise ValueError("roster snapshot not found")
+                if row[0] != "confirmed":
+                    raise ValueError("roster snapshot unavailable")
+            count = self.db.execute(
+                "SELECT count(*) FROM roster_snapshot_members WHERE snapshot_id=? AND included=1",
+                (snapshot_id,),
+            ).fetchone()[0]
+        return {"id": snapshot_id, "state": "confirmed", "included": count}
+
+    def create_profile_batch(self, server_id: str, snapshot_id: str, endpoint_revision: str,
+                             *, actor: str, now: datetime | None = None) -> dict:
+        now = now or self.now()
+        snapshot = self.db.execute(
+            "SELECT state FROM roster_snapshots WHERE id=?", (snapshot_id,),
+        ).fetchone()
+        if not snapshot or snapshot[0] != "confirmed":
+            raise ValueError("confirmed roster required")
+        batch_id = str(uuid.uuid4())
+        members = [row[0] for row in self.db.execute(
+            "SELECT member_id FROM roster_snapshot_members WHERE snapshot_id=? AND included=1 ORDER BY member_id",
+            (snapshot_id,),
+        ).fetchall()]
+        with self.db:
+            self.db.execute(
+                """INSERT INTO profile_batches(
+                     id,server_id,roster_snapshot_id,endpoint_revision,state,created_by,created_at,updated_at
+                   ) VALUES (?,?,?,?,'pending',?,?,?)""",
+                (batch_id, server_id, snapshot_id, endpoint_revision, actor[:128], _iso(now), _iso(now)),
+            )
+            self.db.executemany(
+                """INSERT INTO profile_batch_items(batch_id,member_id,state,updated_at)
+                   VALUES (?,?,'pending',?)""", [(batch_id, member_id, _iso(now)) for member_id in members],
+            )
+        return {"id": batch_id, "state": "pending", "total": len(members)}
+
+    def batch_status(self, batch_id: str) -> dict | None:
+        row = self.db.execute(
+            "SELECT id,server_id,roster_snapshot_id,endpoint_revision,state,created_at,updated_at FROM profile_batches WHERE id=?",
+            (batch_id,),
+        ).fetchone()
+        if not row:
+            return None
+        counts = dict(self.db.execute(
+            "SELECT state,count(*) FROM profile_batch_items WHERE batch_id=? GROUP BY state", (batch_id,),
+        ).fetchall())
+        return {"id": row[0], "server_id": row[1], "roster_snapshot_id": row[2],
+                "endpoint_revision": row[3], "state": row[4], "created_at": row[5],
+                "updated_at": row[6], "counts": counts, "total": sum(counts.values())}
+
+    def batch_members(self, batch_id: str, *, states: tuple[str, ...] = ("pending", "failed")) -> list[dict]:
+        placeholders = ",".join("?" for _ in states)
+        rows = self.db.execute(
+            f"SELECT member_id,state,attempts,profile_id FROM profile_batch_items WHERE batch_id=? AND state IN ({placeholders}) ORDER BY member_id",
+            (batch_id, *states),
+        ).fetchall()
+        return [{"member_id": row[0], "state": row[1], "attempts": row[2], "profile_id": row[3]}
+                for row in rows]
+
+    def set_batch_item(self, batch_id: str, member_id: str, state: str, *,
+                       profile_id: str | None = None, safe_error_code: str | None = None,
+                       now: datetime | None = None) -> None:
+        if state not in {"provisioning", "ready", "needs_review", "failed", "skipped"}:
+            raise ValueError("invalid batch item state")
+        now = now or self.now()
+        with self.db:
+            self.db.execute(
+                """UPDATE profile_batch_items SET state=?,profile_id=COALESCE(?,profile_id),
+                     attempts=attempts+CASE WHEN ?='provisioning' THEN 1 ELSE 0 END,
+                     safe_error_code=?,updated_at=? WHERE batch_id=? AND member_id=?""",
+                (state, profile_id, state, safe_error_code, _iso(now), batch_id, member_id),
+            )
+            counts = dict(self.db.execute(
+                "SELECT state,count(*) FROM profile_batch_items WHERE batch_id=? GROUP BY state", (batch_id,),
+            ).fetchall())
+            terminal = sum(counts.get(value, 0) for value in ("ready", "needs_review", "skipped"))
+            total = sum(counts.values())
+            batch_state = "completed" if total and terminal == total else "running"
+            self.db.execute("UPDATE profile_batches SET state=?,updated_at=? WHERE id=?",
+                            (batch_state, _iso(now), batch_id))
+
+    def owner_bundle_entries(self, batch_id: str) -> list[dict]:
+        rows = self.db.execute(
+            """SELECT i.member_id,i.profile_id,m.support_id,m.display_name
+                 FROM profile_batch_items i JOIN members m ON m.id=i.member_id
+                WHERE i.batch_id=? AND i.state='ready' AND i.profile_id IS NOT NULL
+                ORDER BY m.support_id""", (batch_id,),
+        ).fetchall()
+        return [{"member_id": row[0], "profile_id": row[1], "support_id": row[2],
+                 "display_name": row[3]} for row in rows]
+
+    def create_owner_bundle_record(self, batch_id: str, *, actor: str, expires_at: datetime,
+                                   now: datetime | None = None) -> str:
+        now = now or self.now(); bundle_id = str(uuid.uuid4())
+        with self.db:
+            self.db.execute(
+                """INSERT INTO owner_bundles(
+                     id,batch_id,state,expires_at,created_by,created_at,updated_at
+                   ) VALUES (?,?,'writing',?,?,?,?)""",
+                (bundle_id, batch_id, _iso(expires_at), actor[:128], _iso(now), _iso(now)),
+            )
+        return bundle_id
+
+    def finish_owner_bundle(self, bundle_id: str, *, storage_key: str, sha256: str,
+                            size_bytes: int, now: datetime | None = None) -> None:
+        now = now or self.now()
+        with self.db:
+            self.db.execute(
+                """UPDATE owner_bundles SET state='ready',storage_key=?,sha256=?,size_bytes=?,updated_at=?
+                   WHERE id=? AND state='writing'""",
+                (storage_key, sha256, size_bytes, _iso(now), bundle_id),
+            )
+
+    def owner_bundle(self, bundle_id: str, *, now: datetime | None = None) -> dict | None:
+        now = now or self.now()
+        with self.db:
+            self.db.execute(
+                "UPDATE owner_bundles SET state='expired',updated_at=? WHERE id=? AND state='ready' AND expires_at<=?",
+                (_iso(now), bundle_id, _iso(now)),
+            )
+        row = self.db.execute(
+            """SELECT id,batch_id,state,storage_key,sha256,size_bytes,expires_at,created_at,updated_at
+               FROM owner_bundles WHERE id=?""", (bundle_id,),
+        ).fetchone()
+        if not row:
+            return None
+        keys = ("id", "batch_id", "state", "storage_key", "sha256", "size_bytes",
+                "expires_at", "created_at", "updated_at")
+        return dict(zip(keys, row, strict=True))
+
+    def delete_owner_bundle(self, bundle_id: str, *, now: datetime | None = None) -> str | None:
+        now = now or self.now()
+        row = self.db.execute("SELECT storage_key FROM owner_bundles WHERE id=?", (bundle_id,)).fetchone()
+        if not row:
+            return None
+        with self.db:
+            self.db.execute("UPDATE owner_bundles SET state='deleted',updated_at=? WHERE id=?",
+                            (_iso(now), bundle_id))
+        return row[0]
+
     def set_profile_operation(self, operation_id: str, state: str, *, error_code: str | None = None,
                               now: datetime | None = None) -> None:
         if state not in {"applying", "applied", "delivered", "completed", "failed", "needs_review"}:
@@ -1058,7 +1383,8 @@ class SqliteStore:
                 "leased": leased, "quarantine": quarantine,
                 "exhausted": free == 0, "low": total > 0 and (free <= 3 or free / total <= 0.10)}
 
-    def start_profile_delivery(self, profile_id: str, *, now: datetime | None = None) -> dict:
+    def start_profile_delivery(self, profile_id: str, *, now: datetime | None = None,
+                               allow_repeat: bool = False) -> dict:
         now = now or self.now()
         attempt_id, trace_id = str(uuid.uuid4()), secrets.token_hex(8)
         with self.db:
@@ -1067,7 +1393,7 @@ class SqliteStore:
             ).fetchone()
             if not profile or profile[0] in {"revoked", "failed"}:
                 raise ValueError("profile not found")
-            if profile[1] == "succeeded":
+            if profile[1] == "succeeded" and not allow_repeat:
                 raise ValueError("profile already delivered")
             # Telegram may take several seconds to accept a document.  Serialise sends per
             # profile so a double tap or an HTTP retry cannot deliver two copies.  A process
@@ -1205,18 +1531,21 @@ class SqliteStore:
         return "regenerate"
 
     def member_profiles(self, member_id: str) -> list[dict]:
-        return [
-            {"id": row[0], "server_id": row[1], "address": row[2], "state": row[3],
-             "created_at": row[4], "first_handshake_at": row[5], "delivery_state": row[6],
-             "delivery_updated_at": row[7], "connection_state": row[8],
-             "recovery_action": self._recovery_action(row[3], row[6], row[8])}
-            for row in self.db.execute(
-                """SELECT id,server_id,address,state,created_at,first_handshake_at,
-                          delivery_state,delivery_updated_at,connection_state
-                   FROM vpn_profiles WHERE member_id=? ORDER BY created_at DESC""",
-                (member_id,),
-            ).fetchall()
-        ]
+        items = []
+        for row in self.db.execute(
+            """SELECT id,server_id,address,state,created_at,first_handshake_at,
+                      delivery_state,delivery_updated_at,connection_state,profile_kind
+               FROM vpn_profiles WHERE member_id=? ORDER BY created_at DESC""", (member_id,),
+        ).fetchall():
+            artifact = self.current_profile_artifact(row[0], member_id=member_id) if row[9] == "reality" else None
+            items.append({"id": row[0], "server_id": row[1], "address": row[2], "state": row[3],
+                          "created_at": row[4], "first_handshake_at": row[5], "delivery_state": row[6],
+                          "delivery_updated_at": row[7], "connection_state": row[8],
+                          "profile_kind": row[9], "artifact_state": "ready" if artifact else "none",
+                          "artifact_version": artifact["version"] if artifact else None,
+                          "artifact_updated_at": artifact["updated_at"] if artifact else None,
+                          "recovery_action": ("none" if artifact else self._recovery_action(row[3], row[6], row[8]))})
+        return items
 
     def managed_profiles(self, server_id: str) -> dict[str, dict]:
         return {
@@ -1227,6 +1556,45 @@ class SqliteStore:
             ).fetchall()
         }
 
+    def managed_reality_profiles(self, server_id: str) -> dict[str, dict]:
+        """Return one-way credential references only; raw VLESS UUIDs never enter SQLite."""
+        return {
+            row[1]: {"id": row[0], "created_at": row[2], "state": row[3]}
+            for row in self.db.execute(
+                """SELECT id,credential_ref,created_at,state FROM vpn_profiles
+                   WHERE server_id=? AND profile_kind='reality'
+                     AND state NOT IN ('revoked','failed') AND credential_ref IS NOT NULL""",
+                (server_id,),
+            ).fetchall()
+        }
+
+    def reality_profiles(self, server_id: str) -> list[dict]:
+        rows = self.db.execute(
+            """SELECT p.id,p.member_id,p.server_id,p.credential_ref,m.support_id
+                 FROM vpn_profiles p JOIN members m ON m.id=p.member_id
+                WHERE p.server_id=? AND p.profile_kind='reality'
+                  AND p.state NOT IN ('revoked','failed') AND p.credential_ref IS NOT NULL
+                ORDER BY p.id""",
+            (server_id,),
+        ).fetchall()
+        return [{"id": row[0], "member_id": row[1], "server_id": row[2],
+                 "credential_ref": row[3], "support_id": row[4]} for row in rows]
+
+    def members_missing_profile(self, server_id: str, *, limit: int = 20,
+                                now: datetime | None = None) -> list[str]:
+        now = now or self.now()
+        rows = self.db.execute(
+            """SELECT m.id FROM members m
+                 JOIN access_grants g ON g.member_id=m.id AND g.server_id=? AND g.state='active'
+                    AND (g.valid_until IS NULL OR g.valid_until>?)
+                 LEFT JOIN vpn_profiles p ON p.member_id=m.id AND p.server_id=?
+                    AND p.state NOT IN ('revoked','failed')
+                WHERE m.membership_state='active' AND p.id IS NULL
+                ORDER BY m.id LIMIT ?""",
+            (server_id, _iso(now), server_id, max(1, min(int(limit), 100))),
+        ).fetchall()
+        return [row[0] for row in rows]
+
     def managed_profile_fingerprints(self, server_id: str) -> dict[str, str]:
         return {fingerprint: profile["state"] for fingerprint, profile in self.managed_profiles(server_id).items()}
 
@@ -1235,7 +1603,7 @@ class SqliteStore:
         for row in self.db.execute(
             """SELECT p.id,p.server_id,p.address FROM vpn_profiles p
                LEFT JOIN address_leases l ON l.profile_id=p.id
-               WHERE p.state NOT IN ('revoked','failed') AND l.profile_id IS NULL"""
+               WHERE p.state NOT IN ('revoked','failed') AND p.profile_kind='awg' AND l.profile_id IS NULL"""
         ).fetchall():
             violations.append({"code": "LIVE_PROFILE_WITHOUT_LEASE", "profile_id": row[0],
                                "server_id": row[1], "address": row[2]})
@@ -1260,7 +1628,7 @@ class SqliteStore:
         rows = self.db.execute(
             """SELECT p.id,p.member_id,p.server_id,p.delivery_state,p.delivery_updated_at,p.created_at
                  FROM vpn_profiles p
-                WHERE p.state='applied' AND p.connection_state='never'
+                WHERE p.state='applied' AND p.profile_kind='awg' AND p.connection_state='never'
                   AND (
                     p.delivery_state='none'
                     OR (
@@ -1321,19 +1689,24 @@ class SqliteStore:
                                now: datetime | None = None) -> dict:
         now = now or self.now()
         existing = self.db.execute(
-            "SELECT o.id,o.state,p.server_id,p.public_key,p.state,p.member_id,o.operation FROM profile_operations o JOIN vpn_profiles p ON p.id=o.profile_id WHERE o.idempotency_key=?",
+            "SELECT o.id,o.state,p.server_id,p.public_key,p.state,p.member_id,o.operation,p.profile_kind FROM profile_operations o JOIN vpn_profiles p ON p.id=o.profile_id WHERE o.idempotency_key=?",
             (idempotency_key,),
         ).fetchone()
         if existing:
             if existing[5] != member_id or existing[6] != "revoke":
                 raise ValueError("idempotency key conflict")
+            if existing[7] == "reality":
+                raise ValueError("reality revoke disabled")
             return {"operation_id": existing[0], "operation_state": existing[1], "server_id": existing[2],
                     "public_key": existing[3], "profile_state": existing[4], "replayed": True}
         profile = self.db.execute(
-            "SELECT server_id,public_key,state FROM vpn_profiles WHERE id=? AND member_id=?", (profile_id, member_id)
+            "SELECT server_id,public_key,state,profile_kind FROM vpn_profiles WHERE id=? AND member_id=?",
+            (profile_id, member_id),
         ).fetchone()
         if not profile:
             raise ValueError("profile not found")
+        if profile[3] == "reality":
+            raise ValueError("reality revoke disabled")
         if profile[2] in {"revoked", "failed"}:
             return {"operation_id": None, "operation_state": "completed", "server_id": profile[0],
                     "public_key": profile[1], "profile_state": profile[2], "replayed": True}

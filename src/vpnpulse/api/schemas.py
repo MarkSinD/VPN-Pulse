@@ -249,6 +249,7 @@ class AccessServer(Strict):
     purpose: str | None = Field(default=None, max_length=160)
     recommended: bool
     availability: Literal["available", "low", "exhausted", "maintenance", "disabled"]
+    profile_mode: Literal["one_time", "preprovisioned"] = "one_time"
 
 
 class AccessServers(Strict):
@@ -285,6 +286,10 @@ class ProfileSummary(Strict):
     delivery_state: Literal["none", "pending", "succeeded", "failed", "unknown_legacy"]
     delivery_updated_at: datetime | None = None
     connection_state: Literal["never", "confirmed"]
+    profile_kind: Literal["awg", "reality"] = "awg"
+    artifact_state: Literal["none", "ready"] = "none"
+    artifact_version: int | None = Field(default=None, ge=1)
+    artifact_updated_at: datetime | None = None
     recovery_action: Literal["none", "connected", "contact_owner", "wait", "check_import", "regenerate"]
 
 

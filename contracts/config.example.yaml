@@ -25,6 +25,8 @@ access:
   member_registry_enabled: false
   grants_enabled: false
   issuance_enabled: false
+  preprovisioned_profiles_enabled: false
+  preprovision_new_members_enabled: false
   admin_directory_engine: sql_v2  # use python_v1 only for a temporary read-only rollback
   auto_grant_members: false   # true: active Telegram group members may issue on every enabled server
   address_quarantine_hours: 24

@@ -63,6 +63,8 @@
 | `member_registry_enabled` | boolean | `false` | хранить участника по защищённому Telegram identity и показывать его в Admin |
 | `grants_enabled` | boolean | `false` | разрешить выдачу и отзыв прав на серверы |
 | `issuance_enabled` | boolean | `false` | глобальный аварийный выключатель создания профилей |
+| `preprovisioned_profiles_enabled` | boolean | `false` | включить админские batch-операции и зашифрованные Reality-артефакты |
+| `preprovision_new_members_enabled` | boolean | `false` | после подтверждённого rollout автоматически готовить Reality-файл новым активным участникам; в owner-only режиме оставлять выключенным |
 | `admin_directory_engine` | `sql_v2`, `shadow`, `python_v1` | `sql_v2` | read-only слой Admin; `python_v1` — временный откат, который не изменяет ключи |
 | `auto_grant_members` | boolean | `false` | активный участник Telegram-группы получает права на все доступные серверы |
 | `address_quarantine_hours` | 1–720 | `24` | пауза перед повторным использованием адреса отозванного профиля |
@@ -89,6 +91,14 @@
 | `collector_ref` | строка | — | ссылка на файл учётных данных сборщика (не сами данные) |
 | `access.issuance_enabled` | boolean | `false` | разрешить выдачу на этом сервере |
 | `access.maintenance` | boolean | `false` | временно убрать сервер из выдачи без отключения мониторинга |
+
+### Заранее подготовленные Reality-артефакты
+
+Release B включается только через `access.preprovisioned_profiles_enabled`. Автоподготовка для
+новых участников имеет отдельный выключатель `access.preprovision_new_members_enabled`, который
+остаётся выключенным во время owner-only и подтверждённого roster rollout. Пути к зашифрованному
+хранилищу и отдельному ключу `0600` находятся только в `secrets/access-deployment.json`; SQLite
+хранит непрозрачные ссылки и контрольные суммы, но не UUID или готовый профиль.
 
 ## `monitoring`
 

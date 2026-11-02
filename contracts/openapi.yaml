@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: VPN Pulse API
-  version: 2.3.0
+  version: 2.4.0
   description: Closed Telegram Mini App and probe API. Unknown values are null, never zero.
 servers:
   - url: /api/v1
@@ -168,13 +168,13 @@ paths:
   /access/profiles/{profile_id}/send:
     post:
       tags: [Status]
-      summary: Send a client-built profile once to its owner through the Telegram bot
+      summary: Send a profile to its owner through the Telegram bot
       operationId: sendMyProfile
       security: [{ webSession: [] }]
       parameters:
         - { name: profile_id, in: path, required: true, schema: { type: string, format: uuid } }
       requestBody:
-        required: true
+        required: false
         content:
           application/json:
             schema:
@@ -192,6 +192,25 @@ paths:
         "404": { $ref: "#/components/responses/Problem" }
         "409": { $ref: "#/components/responses/Problem" }
         "502": { $ref: "#/components/responses/Problem" }
+        "503": { $ref: "#/components/responses/Problem" }
+  /access/profiles/{profile_id}/file:
+    get:
+      tags: [Status]
+      summary: Download the current member's durable pre-provisioned profile
+      operationId: downloadMyProfile
+      security: [{ webSession: [] }]
+      parameters:
+        - { name: profile_id, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200":
+          description: Profile file; authenticated, owner-scoped and never cacheable
+          headers:
+            Cache-Control: { schema: { type: string } }
+          content:
+            application/octet-stream: { schema: { type: string, format: binary } }
+        "401": { $ref: "#/components/responses/Problem" }
+        "404": { $ref: "#/components/responses/Problem" }
+        "409": { $ref: "#/components/responses/Problem" }
         "503": { $ref: "#/components/responses/Problem" }
   /access/profiles/{profile_id}/recover:
     post:
@@ -226,6 +245,134 @@ paths:
         "401": { $ref: "#/components/responses/Problem" }
         "404": { $ref: "#/components/responses/Problem" }
         "409": { $ref: "#/components/responses/Problem" }
+  /admin/rosters/preview:
+    post:
+      tags: [Admin]
+      summary: Freeze a reviewable snapshot of the current member roster
+      operationId: previewRoster
+      security: [{ webSession: [] }]
+      responses:
+        "201": { description: Immutable roster preview, content: { application/json: { schema: { type: object } } } }
+        "401": { $ref: "#/components/responses/Problem" }
+        "403": { $ref: "#/components/responses/Problem" }
+  /admin/rosters/{snapshot_id}/confirm:
+    post:
+      tags: [Admin]
+      summary: Confirm an immutable roster before profile generation
+      operationId: confirmRoster
+      security: [{ webSession: [] }]
+      parameters:
+        - { name: snapshot_id, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200": { description: Confirmed roster, content: { application/json: { schema: { type: object } } } }
+        "401": { $ref: "#/components/responses/Problem" }
+        "403": { $ref: "#/components/responses/Problem" }
+        "404": { $ref: "#/components/responses/Problem" }
+  /admin/profile-batches:
+    post:
+      tags: [Admin]
+      summary: Create a resumable pre-provisioning batch from a confirmed roster
+      operationId: createProfileBatch
+      security: [{ webSession: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [server_id, roster_snapshot_id]
+              properties:
+                server_id: { $ref: "#/components/schemas/PublicId" }
+                roster_snapshot_id: { type: string, format: uuid }
+      responses:
+        "201": { description: Batch created, content: { application/json: { schema: { type: object } } } }
+        "401": { $ref: "#/components/responses/Problem" }
+        "403": { $ref: "#/components/responses/Problem" }
+        "409": { $ref: "#/components/responses/Problem" }
+        "503": { $ref: "#/components/responses/Problem" }
+  /admin/profile-batches/{batch_id}:
+    get:
+      tags: [Admin]
+      summary: Read resumable batch progress without profile secrets
+      operationId: getProfileBatch
+      security: [{ webSession: [] }]
+      parameters:
+        - { name: batch_id, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200": { description: Batch status, content: { application/json: { schema: { type: object } } } }
+        "404": { $ref: "#/components/responses/Problem" }
+  /admin/profile-batches/{batch_id}/run:
+    post:
+      tags: [Admin]
+      summary: Run or resume a pre-provisioning batch idempotently
+      operationId: runProfileBatch
+      security: [{ webSession: [] }]
+      parameters:
+        - { name: batch_id, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200": { description: Updated batch status, content: { application/json: { schema: { type: object } } } }
+        "404": { $ref: "#/components/responses/Problem" }
+        "503": { $ref: "#/components/responses/Problem" }
+  /admin/profile-batches/{batch_id}/owner-bundle:
+    post:
+      tags: [Admin]
+      summary: Build an encrypted owner-only export for one completed batch
+      operationId: createOwnerBundle
+      security: [{ webSession: [] }]
+      parameters:
+        - { name: batch_id, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "201": { description: Bundle metadata and one-time recovery key, content: { application/json: { schema: { type: object } } } }
+        "409": { $ref: "#/components/responses/Problem" }
+  /admin/servers/{serverId}/profile-artifacts:refresh:
+    post:
+      tags: [Admin]
+      summary: Rebuild durable profile files for a new endpoint revision without changing UUIDs
+      operationId: refreshProfileArtifacts
+      security: [{ webSession: [] }]
+      parameters:
+        - { name: serverId, in: path, required: true, schema: { $ref: "#/components/schemas/PublicId" } }
+      responses:
+        "200": { description: Refresh result with updated, skipped and failed counts, content: { application/json: { schema: { type: object } } } }
+        "409": { $ref: "#/components/responses/Problem" }
+        "503": { $ref: "#/components/responses/Problem" }
+  /admin/owner-bundles/{bundle_id}:
+    get:
+      tags: [Admin]
+      summary: Read owner-bundle metadata
+      operationId: getOwnerBundle
+      security: [{ webSession: [] }]
+      parameters:
+        - { name: bundle_id, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200": { description: Bundle metadata, content: { application/json: { schema: { type: object } } } }
+        "404": { $ref: "#/components/responses/Problem" }
+    delete:
+      tags: [Admin]
+      summary: Delete an owner bundle before or after expiry
+      operationId: deleteOwnerBundle
+      security: [{ webSession: [] }]
+      parameters:
+        - { name: bundle_id, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "204": { description: Bundle deleted }
+        "404": { $ref: "#/components/responses/Problem" }
+  /admin/owner-bundles/{bundle_id}/file:
+    get:
+      tags: [Admin]
+      summary: Download the encrypted owner bundle
+      operationId: downloadOwnerBundle
+      security: [{ webSession: [] }]
+      parameters:
+        - { name: bundle_id, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200":
+          description: Encrypted bundle; recovery key is never stored with it
+          content:
+            application/octet-stream: { schema: { type: string, format: binary } }
+        "404": { $ref: "#/components/responses/Problem" }
+        "503": { $ref: "#/components/responses/Problem" }
   /admin/members:
     get:
       tags: [Admin]

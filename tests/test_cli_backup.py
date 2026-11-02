@@ -73,6 +73,28 @@ def test_restore_into_empty_directory_and_permissions(tmp_path):
         assert (target / "secrets/sample.token").stat().st_mode & 0o777 == 0o600
 
 
+def test_backup_and_rehearsal_restore_include_encrypted_profile_artifacts(tmp_path):
+    config, _ = prepared(tmp_path)
+    artifacts = tmp_path / "durable-artifacts"
+    artifacts.mkdir()
+    (artifacts / "opaque.bin").write_bytes(b"encrypted-not-a-vless-profile")
+    key = config.parent / "secrets" / "profile-artifacts.key"
+    key.write_text("YWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYQ==\n", encoding="ascii")
+    deployment = {"artifact_store": {"enabled": True, "root": str(artifacts), "key_file": str(key)}}
+    (config.parent / "secrets" / "access-deployment.json").write_text(
+        json.dumps(deployment), encoding="utf-8")
+    archive = make_backup(config, tmp_path / "backups")
+    with tarfile.open(archive) as tar:
+        assert "profile-artifacts/opaque.bin" in set(tar.getnames())
+    target = tmp_path / "restored"
+    code, sink = run_cli("restore", archive, "--config", config, "--into", target)
+    assert code == 0, sink.text
+    assert (target / "profile-artifacts/opaque.bin").read_bytes() == b"encrypted-not-a-vless-profile"
+    restored_deployment = json.loads(
+        (target / "secrets/access-deployment.json").read_text(encoding="utf-8"))
+    assert Path(restored_deployment["artifact_store"]["root"]) == (target / "profile-artifacts").resolve()
+
+
 def test_restore_into_nonempty_directory_refuses(tmp_path):
     config, _ = prepared(tmp_path)
     archive = make_backup(config, tmp_path / "backups")

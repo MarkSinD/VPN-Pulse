@@ -3,13 +3,18 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
+import hashlib
 import json
 import re
 import subprocess
 from typing import Protocol
+from urllib.parse import quote, unquote, urlencode, urlsplit
+import uuid
 
 from vpnpulse.access_policy import issuance_decision
+from vpnpulse.artifact_store import ArtifactIdentity, ArtifactStoreError, EncryptedArtifactStore
+from vpnpulse.owner_bundle import OwnerBundleError, OwnerBundleStore
 from vpnpulse.storage.store import SqliteStore
 
 
@@ -17,6 +22,8 @@ class Provisioner(Protocol):
     def issue(self, *, server_id: str, public_key: str, address: str, idempotency_key: str) -> dict: ...
     def revoke(self, *, server_id: str, public_key: str, idempotency_key: str) -> dict: ...
     def inspect(self, *, server_id: str) -> dict: ...
+    def issue_reality(self, *, server_id: str, client_id: str, label: str,
+                      idempotency_key: str) -> dict: ...
 
 
 @dataclass(frozen=True)
@@ -28,8 +35,226 @@ class ProfileServiceError(RuntimeError):
 
 
 class ProfileService:
-    def __init__(self, store: SqliteStore, config: dict, deployment: dict, provisioner: Provisioner) -> None:
+    def __init__(self, store: SqliteStore, config: dict, deployment: dict, provisioner: Provisioner,
+                 artifact_store: EncryptedArtifactStore | None = None,
+                 owner_bundle_store: OwnerBundleStore | None = None) -> None:
         self.store, self.config, self.deployment, self.provisioner = store, config, deployment, provisioner
+        self.artifact_store = artifact_store
+        self.owner_bundle_store = owner_bundle_store or (
+            OwnerBundleStore(artifact_store.root / "owner-bundles") if artifact_store else None)
+
+    def is_preprovisioned_reality(self, server_id: str) -> bool:
+        server = (self.deployment.get("servers") or {}).get(server_id) or {}
+        return server.get("profile_mode") == "preprovisioned_reality"
+
+    def preprovisioning_enabled(self) -> bool:
+        """Return the global circuit-breaker state for durable Reality profiles."""
+        return (self.config.get("access") or {}).get("preprovisioned_profiles_enabled") is True
+
+    def _require_preprovisioning_enabled(self) -> None:
+        if not self.preprovisioning_enabled():
+            raise ProfileServiceError("reality_preprovisioning_disabled")
+
+    @staticmethod
+    def _reality_uri(server: dict, client_id: str, label: str) -> bytes:
+        reality = server.get("reality") or {}
+        endpoint = str(server.get("endpoint") or "")
+        if ":" not in endpoint or any(char in endpoint for char in "\r\n/?#"):
+            raise ProfileServiceError("invalid_reality_deployment")
+        required = {"public_key": reality.get("public_key"), "short_id": reality.get("short_id"),
+                    "server_name": reality.get("server_name")}
+        if not all(isinstance(value, str) and value for value in required.values()):
+            raise ProfileServiceError("invalid_reality_deployment")
+        query = urlencode({"encryption": "none", "flow": reality.get("flow", "xtls-rprx-vision"),
+                           "fp": reality.get("fingerprint", "chrome"), "pbk": required["public_key"],
+                           "security": "reality", "sid": required["short_id"],
+                           "sni": required["server_name"], "type": "tcp"})
+        uri = f"vless://{client_id}@{endpoint}?{query}#{quote(label, safe='-_.~')}\n"
+        return uri.encode("utf-8")
+
+    def preprovision_reality(self, *, member_id: str, server_id: str,
+                             idempotency_key: str) -> dict:
+        self._require_preprovisioning_enabled()
+        if not self.is_preprovisioned_reality(server_id) or self.artifact_store is None:
+            raise ProfileServiceError("reality_preprovisioning_disabled")
+        server = (self.deployment.get("servers") or {}).get(server_id) or {}
+        endpoint_revision = str(server.get("endpoint_revision") or "")
+        if not endpoint_revision or len(endpoint_revision) > 80:
+            raise ProfileServiceError("invalid_endpoint_revision")
+        existing = self.store.db.execute(
+            """SELECT p.id,p.state,o.state FROM vpn_profiles p JOIN profile_operations o ON o.profile_id=p.id
+               WHERE o.idempotency_key=?""", (idempotency_key,),
+        ).fetchone()
+        if existing:
+            artifact = self.store.current_profile_artifact(existing[0], member_id=member_id)
+            if artifact:
+                return {"profile_id": existing[0], "profile_state": existing[1],
+                        "artifact_state": "ready", "replayed": True}
+            if existing[2] == "failed":
+                raise ProfileServiceError("provisioner_failed")
+            # The UUID is intentionally absent from SQLite.  Without a ready
+            # artifact we cannot prove whether a previous remote apply
+            # happened, and must never generate a second credential.
+            raise ProfileServiceError("provisioner_result_unknown")
+        client_id = str(uuid.uuid4())
+        credential_ref = hashlib.sha256(client_id.encode()).hexdigest()
+        try:
+            reservation = self.store.reserve_reality_profile(
+                member_id, server_id, credential_ref, idempotency_key=idempotency_key)
+        except ValueError as error:
+            raise ProfileServiceError(str(error).replace(" ", "_")) from error
+        if reservation["replayed"]:
+            artifact = self.store.current_profile_artifact(reservation["profile_id"], member_id=member_id)
+            if artifact:
+                return {**reservation, "artifact_state": "ready"}
+            raise ProfileServiceError("provisioner_result_unknown")
+        profile_id, operation_id = reservation["profile_id"], reservation["operation_id"]
+        label_data = self.store.member_label(member_id) or {}
+        support_id = str(label_data.get("support_id") or member_id[:8])
+        label = f"VPN Pulse {support_id}"
+        content = self._reality_uri(server, client_id, label)
+        identity = ArtifactIdentity(profile_id, member_id, server_id, 1, endpoint_revision)
+        metadata = self.artifact_store.put(identity, content)
+        filename = f"vpn-{server_id}-{support_id}.txt"
+        artifact_id = self.store.add_profile_artifact(
+            profile_id, version=1, endpoint_revision=endpoint_revision, filename=filename,
+            media_type="text/plain; charset=utf-8", **metadata)
+        self.store.set_profile_operation(operation_id, "applying")
+        try:
+            self.provisioner.issue_reality(server_id=server_id, client_id=client_id,
+                                           label=support_id, idempotency_key=idempotency_key)
+        except TimeoutError as error:
+            self.store.set_profile_operation(operation_id, "needs_review", error_code="PROVISIONER_TIMEOUT")
+            raise ProfileServiceError("provisioner_result_unknown") from error
+        except Exception as error:
+            self.store.set_profile_operation(operation_id, "failed", error_code="PROVISIONER_FAILED")
+            raise ProfileServiceError("provisioner_failed") from error
+        try:
+            committed = self.store.mark_profile_artifact_ready(artifact_id, operation_id)
+            if not committed:
+                raise RuntimeError("artifact state changed")
+        except Exception as error:
+            # Xray has already accepted the credential.  Preserve the same
+            # UUID/artifact and force reconciliation instead of retrying with
+            # another UUID.
+            self.store.set_profile_operation(
+                operation_id, "needs_review", error_code="ARTIFACT_COMMIT_FAILED")
+            raise ProfileServiceError("provisioner_result_unknown") from error
+        return {"profile_id": profile_id, "profile_state": "applied", "artifact_state": "ready",
+                "artifact_version": 1, "replayed": False}
+
+    def run_reality_batch(self, batch_id: str, *, actor: str) -> dict:
+        self._require_preprovisioning_enabled()
+        status = self.store.batch_status(batch_id)
+        if not status:
+            raise ProfileServiceError("batch_not_found")
+        server_id = status["server_id"]
+        processed = 0
+        for item in self.store.batch_members(batch_id):
+            member_id = item["member_id"]
+            self.store.set_batch_item(batch_id, member_id, "provisioning")
+            try:
+                self.store.grant_access(member_id, server_id, actor=actor,
+                                        reason="confirmed roster preprovision")
+                result = self.preprovision_reality(
+                    member_id=member_id, server_id=server_id,
+                    idempotency_key=f"batch:{batch_id}:{member_id}")
+                self.store.set_batch_item(batch_id, member_id, "ready", profile_id=result["profile_id"])
+                processed += 1
+            except ProfileServiceError as error:
+                state = "needs_review" if error.code == "provisioner_result_unknown" else "failed"
+                self.store.set_batch_item(batch_id, member_id, state, safe_error_code=error.code.upper())
+        return {"processed": processed, **(self.store.batch_status(batch_id) or {})}
+
+    def refresh_reality_artifacts(self, server_id: str) -> dict:
+        """Rebuild durable files for an endpoint revision without changing any client UUID."""
+        self._require_preprovisioning_enabled()
+        if not self.is_preprovisioned_reality(server_id) or self.artifact_store is None:
+            raise ProfileServiceError("reality_preprovisioning_disabled")
+        server = (self.deployment.get("servers") or {}).get(server_id) or {}
+        endpoint_revision = str(server.get("endpoint_revision") or "")
+        if not endpoint_revision or len(endpoint_revision) > 80:
+            raise ProfileServiceError("invalid_endpoint_revision")
+        updated = skipped = failed = 0
+        for profile in self.store.reality_profiles(server_id):
+            current = self.store.current_profile_artifact(profile["id"], member_id=profile["member_id"])
+            if current is None:
+                failed += 1
+                continue
+            if current["endpoint_revision"] == endpoint_revision:
+                skipped += 1
+                continue
+            try:
+                old_content = self.artifact_store.read(
+                    current["storage_key"],
+                    ArtifactIdentity(profile["id"], profile["member_id"], server_id,
+                                     current["version"], current["endpoint_revision"]),
+                    sha256=current["sha256"], size_bytes=current["size_bytes"])
+                parsed = urlsplit(old_content.decode("utf-8").strip())
+                if parsed.scheme != "vless" or parsed.password is not None or parsed.username is None:
+                    raise ValueError("invalid durable profile")
+                parsed_id = uuid.UUID(parsed.username)
+                if parsed_id.version != 4:
+                    raise ValueError("durable profile is not UUIDv4")
+                client_id = str(parsed_id)
+                if not hashlib.sha256(client_id.encode()).hexdigest() == profile["credential_ref"]:
+                    raise ValueError("credential reference mismatch")
+                label = unquote(parsed.fragment) or f"VPN Pulse {profile['support_id']}"
+                content = self._reality_uri(server, client_id, label)
+                version = self.store.next_profile_artifact_version(profile["id"])
+                identity = ArtifactIdentity(profile["id"], profile["member_id"], server_id,
+                                            version, endpoint_revision)
+                metadata = self.artifact_store.put(identity, content)
+                try:
+                    artifact_id = self.store.add_profile_artifact(
+                        profile["id"], version=version, endpoint_revision=endpoint_revision,
+                        filename=current["filename"], media_type=current["media_type"], **metadata)
+                    if not self.store.mark_profile_artifact_ready(artifact_id, None):
+                        raise RuntimeError("artifact state changed")
+                except Exception:
+                    self.artifact_store.delete(metadata["storage_key"])
+                    raise
+                updated += 1
+            except (ArtifactStoreError, UnicodeError, ValueError, RuntimeError):
+                failed += 1
+        return {"server_id": server_id, "endpoint_revision": endpoint_revision,
+                "updated": updated, "skipped": skipped, "failed": failed,
+                "ok": failed == 0}
+
+    def create_owner_bundle(self, batch_id: str, *, actor: str, ttl_hours: int = 24) -> dict:
+        if self.artifact_store is None or self.owner_bundle_store is None:
+            raise ProfileServiceError("artifact_store_unavailable")
+        status = self.store.batch_status(batch_id)
+        if not status or status["state"] != "completed":
+            raise ProfileServiceError("completed_batch_required")
+        entries, manifest = [], []
+        for row in self.store.owner_bundle_entries(batch_id):
+            artifact = self.store.current_profile_artifact(row["profile_id"], member_id=row["member_id"])
+            if artifact is None:
+                raise ProfileServiceError("artifact_not_ready")
+            try:
+                content = self.artifact_store.read(
+                    artifact["storage_key"],
+                    ArtifactIdentity(row["profile_id"], row["member_id"], status["server_id"],
+                                     artifact["version"], artifact["endpoint_revision"]),
+                    sha256=artifact["sha256"], size_bytes=artifact["size_bytes"])
+            except ArtifactStoreError as error:
+                raise ProfileServiceError("artifact_unavailable") from error
+            entries.append((artifact["filename"], content))
+            manifest.append({"support_id": row["support_id"], "display_name": row["display_name"],
+                             "filename": artifact["filename"], "artifact_version": artifact["version"]})
+        now = self.store.now()
+        bundle_id = self.store.create_owner_bundle_record(
+            batch_id, actor=actor, expires_at=now + timedelta(hours=ttl_hours), now=now)
+        try:
+            result = self.owner_bundle_store.create(bundle_id, entries, manifest)
+        except (ArtifactStoreError, OwnerBundleError, OSError) as error:
+            raise ProfileServiceError("owner_bundle_write_failed") from error
+        self.store.finish_owner_bundle(bundle_id, storage_key=result["storage_key"],
+                                       sha256=result["sha256"], size_bytes=result["size_bytes"], now=now)
+        return {"id": bundle_id, "state": "ready", "files": len(entries),
+                "recovery_key": result["recovery_key"],
+                "expires_at": self.store.owner_bundle(bundle_id, now=now)["expires_at"]}
 
     def issue(self, *, member_id: str, server_id: str, public_key: str, idempotency_key: str) -> dict:
         decision = issuance_decision(self.config, server_id)
@@ -64,6 +289,11 @@ class ProfileService:
                 "delivery": delivery, "recoverability": "client_memory"}
 
     def pool_status(self, server_id: str) -> dict:
+        if self.is_preprovisioned_reality(server_id):
+            enabled = self.artifact_store is not None and (
+                self.config.get("access") or {}).get("preprovisioned_profiles_enabled") is True
+            return {"total": 0, "free": 0, "used_or_quarantined": 0, "leased": 0,
+                    "quarantine": 0, "exhausted": not enabled, "low": False}
         server = (self.deployment.get("servers") or {}).get(server_id) or {}
         status = self.store.profile_pool_status(server_id, list(server.get("addresses") or []))
         access = self.config.get("access") or {}
@@ -104,6 +334,19 @@ class ProfileService:
 
     def reconcile(self, *, server_id: str) -> dict:
         observed = self.provisioner.inspect(server_id=server_id)
+        if self.is_preprovisioned_reality(server_id):
+            if observed.get("persistent_checked") is not True:
+                raise ProfileServiceError("persistent_inspection_unavailable")
+            actual = set(observed.get("credential_refs") or [])
+            managed_profiles = self.store.managed_reality_profiles(server_id)
+            expected = set(managed_profiles)
+            missing = sorted(expected - actual)
+            unmanaged = sorted(actual - expected)
+            return {"server_id": server_id, "managed": len(expected), "observed": len(actual),
+                    "missing_managed": missing, "unmanaged": unmanaged,
+                    "connected_updated": 0,
+                    "inventory": {"kind": "xray-reality", "client_count": len(actual)},
+                    "ok": not missing}
         if observed.get("live_checked") is False:
             raise ProfileServiceError("live_inspection_unavailable")
         inventory = self.store.sync_peer_inventory(server_id, observed)
@@ -156,6 +399,25 @@ class ProfileService:
                 failed += 1
         return {"processed": processed, "failed": failed}
 
+    def preprovision_missing_active_members(self, *, limit_per_server: int = 20) -> dict:
+        """Converge new active group members to one durable profile per Reality server."""
+        access = self.config.get("access") or {}
+        if not self.preprovisioning_enabled() or access.get("preprovision_new_members_enabled") is not True:
+            return {"processed": 0, "failed": 0}
+        processed = failed = 0
+        for server_id, server in (self.deployment.get("servers") or {}).items():
+            if server.get("profile_mode") != "preprovisioned_reality":
+                continue
+            for member_id in self.store.members_missing_profile(server_id, limit=limit_per_server):
+                try:
+                    self.preprovision_reality(
+                        member_id=member_id, server_id=server_id,
+                        idempotency_key=f"auto:{server_id}:{member_id}")
+                    processed += 1
+                except ProfileServiceError:
+                    failed += 1
+        return {"processed": processed, "failed": failed}
+
     def cleanup_orphan_profiles(self, *, limit: int = 20) -> dict:
         """Revoke profiles whose secret config was lost before Telegram delivery.
 
@@ -203,6 +465,13 @@ class SshProvisioner:
 
     def inspect(self, *, server_id: str) -> dict:
         remote, _ = self._call(server_id, {"operation": "inspect"})
+        return remote
+
+    def issue_reality(self, *, server_id: str, client_id: str, label: str,
+                      idempotency_key: str) -> dict:
+        remote, _ = self._call(server_id, {"operation": "reality_issue", "client_id": client_id,
+                                           "label": label, "idempotency_key": idempotency_key,
+                                           "dry_run": False})
         return remote
 
     def _call(self, server_id: str, request: dict) -> tuple[dict, dict]:

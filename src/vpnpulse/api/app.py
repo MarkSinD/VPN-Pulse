@@ -33,12 +33,14 @@ from vpnpulse.admin_directory_repository import (
 from vpnpulse.api.read_model import ReadModel, ReadModelUnavailable, StatusOnlyReadModel, pick_language
 from vpnpulse.api.security import RateLimiter, client_address
 from vpnpulse.auth import AuthenticationError, MembershipChecker, validate_telegram_init_data
+from vpnpulse.artifact_store import ArtifactIdentity, ArtifactStoreError
+from vpnpulse.owner_bundle import OwnerBundleError
 from vpnpulse.profile_service import ProfileService, ProfileServiceError
 from vpnpulse.storage.database import apply_migrations, connect
 from vpnpulse.storage.store import SqliteStore, sync_servers
 
 # The version the API reports is the contract it implements; a test keeps the two equal.
-API_VERSION = "2.3.0"
+API_VERSION = "2.4.0"
 log = logging.getLogger(__name__)
 
 
@@ -156,6 +158,12 @@ class ProfileSendInput(BaseModel):
         if any(marker not in value for marker in required) or "\x00" in value:
             raise ValueError("invalid VPN profile")
         return value
+
+
+class ProfileBatchInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    server_id: str = Field(pattern=r"^[a-z][a-z0-9-]{1,63}$")
+    roster_snapshot_id: str = Field(min_length=36, max_length=36)
 
 
 def _migrations_dir() -> Path:
@@ -303,6 +311,11 @@ def create_app(
             raise HTTPException(status_code=403, detail={"code": "ROLE_REQUIRED"})
         return session
 
+    def require_current_membership(member_id: str) -> None:
+        telegram_id = store.telegram_id_for_member(member_id)
+        if telegram_id is None or membership.role_for(telegram_id) not in {"member", "admin"}:
+            raise HTTPException(status_code=403, detail={"code": "MEMBERSHIP_REQUIRED"})
+
     def lang_of(request: Request) -> str:
         return pick_language(request.headers.get("accept-language"), default_language)
 
@@ -401,7 +414,8 @@ def create_app(
                        if isinstance(raw_purpose, dict) else raw_purpose)
             item = {"id": server["id"], "name": name, "country_code": server.get("country_code") or "ZZ",
                     "purpose": str(purpose) if purpose else None,
-                    "recommended": False, "availability": availability}
+                    "recommended": False, "availability": availability,
+                    "profile_mode": access_cfg.get("profile_mode", "one_time")}
             eligible.append(item)
             # Lower values are more preferable (the same rule is used by the status recommender).
             priorities[item["id"]] = (int(server.get("recommended_priority", 100)), order)
@@ -456,6 +470,8 @@ def create_app(
             raise HTTPException(status_code=409, detail={"code": "MEMBER_REGISTRY_REQUIRED"})
         if profile_service is None:
             raise HTTPException(status_code=503, detail={"code": "ISSUANCE_UNAVAILABLE"})
+        if profile_service.is_preprovisioned_reality(server_id):
+            raise HTTPException(status_code=409, detail={"code": "PROFILE_ALREADY_PREPARED_OR_PENDING"})
         if not idempotency_key or len(idempotency_key) > 128:
             raise HTTPException(status_code=400, detail={"code": "IDEMPOTENCY_KEY_REQUIRED"})
         check_delivery_channel(session.identity.member_id)
@@ -476,7 +492,7 @@ def create_app(
         return {"items": store.member_profiles(session.identity.member_id)}
 
     @app.post("/api/v1/access/profiles/{profile_id}/send", status_code=204)
-    def send_profile(profile_id: str, payload: ProfileSendInput,
+    def send_profile(profile_id: str, payload: ProfileSendInput | None = None,
                      vpnpulse_session: str | None = Cookie(default=None)):
         session = require_session(vpnpulse_session)
         member_id = session.identity.member_id
@@ -485,11 +501,35 @@ def create_app(
         profile = next((item for item in store.member_profiles(member_id) if item["id"] == profile_id), None)
         if profile is None or profile["state"] in {"revoked", "failed"}:
             raise HTTPException(status_code=404, detail={"code": "PROFILE_NOT_FOUND"})
+        reality = profile.get("profile_kind") == "reality"
+        if reality:
+            require_current_membership(member_id)
+            if profile_service is None or profile_service.artifact_store is None:
+                raise HTTPException(status_code=503, detail={"code": "PROFILE_ARTIFACT_UNAVAILABLE"})
+            artifact = store.current_profile_artifact(profile_id, member_id=member_id)
+            if artifact is None:
+                raise HTTPException(status_code=409, detail={"code": "PROFILE_ARTIFACT_NOT_READY"})
+            try:
+                content = profile_service.artifact_store.read(
+                    artifact["storage_key"],
+                    ArtifactIdentity(profile_id, member_id, profile["server_id"], artifact["version"],
+                                     artifact["endpoint_revision"]),
+                    sha256=artifact["sha256"], size_bytes=artifact["size_bytes"],
+                )
+            except ArtifactStoreError as error:
+                log.error("profile artifact unavailable: %s", type(error).__name__)
+                raise HTTPException(status_code=503, detail={"code": "PROFILE_ARTIFACT_UNAVAILABLE"}) from error
+            filename = artifact["filename"]
+        else:
+            if payload is None:
+                raise HTTPException(status_code=422, detail={"code": "PROFILE_CONFIG_REQUIRED"})
+            content = payload.config
+            filename = f"vpn-{profile['server_id']}.conf"
         telegram_id = store.telegram_id_for_member(member_id)
         if profile_sender is None or telegram_id is None:
             raise HTTPException(status_code=503, detail={"code": "TELEGRAM_DELIVERY_UNAVAILABLE"})
         try:
-            attempt = store.start_profile_delivery(profile_id, now=now())
+            attempt = store.start_profile_delivery(profile_id, now=now(), allow_repeat=reality)
         except ValueError as error:
             message = str(error)
             code = ("PROFILE_ALREADY_DELIVERED" if "already delivered" in message else
@@ -498,7 +538,7 @@ def create_app(
             raise HTTPException(status_code=409 if code != "PROFILE_NOT_FOUND" else 404,
                                 detail={"code": code}) from error
         try:
-            delivery = profile_sender(telegram_id, f"vpn-{profile['server_id']}.conf", payload.config)
+            delivery = profile_sender(telegram_id, filename, content)
         except Exception as error:
             store.finish_profile_delivery(attempt["id"], succeeded=False,
                                           safe_code="TELEGRAM_DELIVERY_FAILED", now=now())
@@ -516,6 +556,35 @@ def create_app(
         store.finish_profile_delivery(attempt["id"], succeeded=True, telegram_message_id=message_id, now=now())
         return Response(status_code=204, headers={"Cache-Control": "no-store", "Pragma": "no-cache"})
 
+    @app.get("/api/v1/access/profiles/{profile_id}/file")
+    def download_profile_file(profile_id: str, vpnpulse_session: str | None = Cookie(default=None)):
+        session = require_session(vpnpulse_session)
+        member_id = session.identity.member_id
+        if not member_id:
+            raise HTTPException(status_code=409, detail={"code": "MEMBER_REGISTRY_REQUIRED"})
+        require_current_membership(member_id)
+        profile = next((item for item in store.member_profiles(member_id) if item["id"] == profile_id), None)
+        if not profile or profile.get("profile_kind") != "reality" or profile["state"] in {"revoked", "failed"}:
+            raise HTTPException(status_code=404, detail={"code": "PROFILE_NOT_FOUND"})
+        artifact = store.current_profile_artifact(profile_id, member_id=member_id)
+        if artifact is None or profile_service is None or profile_service.artifact_store is None:
+            raise HTTPException(status_code=409, detail={"code": "PROFILE_ARTIFACT_NOT_READY"})
+        try:
+            content = profile_service.artifact_store.read(
+                artifact["storage_key"],
+                ArtifactIdentity(profile_id, member_id, profile["server_id"], artifact["version"],
+                                 artifact["endpoint_revision"]),
+                sha256=artifact["sha256"], size_bytes=artifact["size_bytes"],
+            )
+        except ArtifactStoreError as error:
+            log.error("profile artifact unavailable: %s", type(error).__name__)
+            raise HTTPException(status_code=503, detail={"code": "PROFILE_ARTIFACT_UNAVAILABLE"}) from error
+        return Response(content=content, media_type=artifact["media_type"], headers={
+            "Cache-Control": "no-store, max-age=0", "Pragma": "no-cache",
+            "Content-Disposition": f'attachment; filename="{artifact["filename"]}"',
+            "X-Content-Type-Options": "nosniff",
+        })
+
     @app.post("/api/v1/access/profiles/{profile_id}/recover", response_model=schemas.ProfileRevokeResponse)
     def recover_profile(profile_id: str,
                         idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
@@ -531,7 +600,8 @@ def create_app(
             return profile_service.revoke(member_id=session.identity.member_id, profile_id=profile_id,
                                           idempotency_key=idempotency_key)
         except ProfileServiceError as error:
-            status = 404 if error.code == "profile_not_found" else 503
+            status = (404 if error.code == "profile_not_found" else
+                      409 if error.code == "reality_revoke_disabled" else 503)
             raise HTTPException(status_code=status, detail={"code": error.code.upper()}) from error
 
     @app.post("/api/v1/access/profiles/{profile_id}/download-confirmation", status_code=204)
@@ -559,13 +629,154 @@ def create_app(
             return profile_service.revoke(member_id=session.identity.member_id, profile_id=profile_id,
                                           idempotency_key=idempotency_key)
         except ProfileServiceError as error:
-            status = 404 if error.code == "profile_not_found" else 503
+            status = (404 if error.code == "profile_not_found" else
+                      409 if error.code == "reality_revoke_disabled" else 503)
             raise HTTPException(status_code=status, detail={"code": error.code.upper()}) from error
 
     @app.get("/api/v1/admin/dashboard/summary", response_model=schemas.AdminDashboardSummary)
     def admin_dashboard_summary(vpnpulse_session: str | None = Cookie(default=None)):
         require_session(vpnpulse_session, "admin")
         return store.admin_dashboard_summary(now=now())
+
+    @app.post("/api/v1/admin/rosters/preview", status_code=201)
+    def preview_roster(vpnpulse_session: str | None = Cookie(default=None)):
+        session = require_session(vpnpulse_session, "admin")
+        actor = session.identity.member_id or "admin-session"
+        result = store.create_roster_preview(actor=actor, now=now())
+        store.audit(actor=actor, role="admin", action="roster.preview",
+                    target_type="roster", target_id=result["id"], details={
+                        "known_active": result["known_active"], "unknown": result["unknown"],
+                        "left": result["left"], "banned": result["banned"]}, now=now())
+        return result
+
+    @app.post("/api/v1/admin/rosters/{snapshot_id}/confirm")
+    def confirm_roster(snapshot_id: str, vpnpulse_session: str | None = Cookie(default=None)):
+        session = require_session(vpnpulse_session, "admin")
+        actor = session.identity.member_id or "admin-session"
+        try:
+            result = store.confirm_roster(snapshot_id, now=now())
+        except ValueError as error:
+            raise HTTPException(status_code=404, detail={"code": "ROSTER_NOT_FOUND"}) from error
+        store.audit(actor=actor, role="admin", action="roster.confirm",
+                    target_type="roster", target_id=snapshot_id,
+                    details={"included": result["included"]}, now=now())
+        return result
+
+    @app.post("/api/v1/admin/profile-batches", status_code=201)
+    def create_profile_batch(payload: ProfileBatchInput,
+                             vpnpulse_session: str | None = Cookie(default=None)):
+        session = require_session(vpnpulse_session, "admin")
+        actor = session.identity.member_id or "admin-session"
+        if (config or {}).get("access", {}).get("preprovisioned_profiles_enabled") is not True:
+            raise HTTPException(status_code=503, detail={"code": "PREPROVISIONING_DISABLED"})
+        if profile_service is None or not profile_service.is_preprovisioned_reality(payload.server_id):
+            raise HTTPException(status_code=404, detail={"code": "REALITY_SERVER_NOT_FOUND"})
+        server = (profile_service.deployment.get("servers") or {}).get(payload.server_id) or {}
+        try:
+            result = store.create_profile_batch(
+                payload.server_id, payload.roster_snapshot_id, str(server.get("endpoint_revision") or ""),
+                actor=actor, now=now())
+        except ValueError as error:
+            raise HTTPException(status_code=409, detail={"code": "CONFIRMED_ROSTER_REQUIRED"}) from error
+        return result
+
+    @app.get("/api/v1/admin/profile-batches/{batch_id}")
+    def profile_batch_status(batch_id: str, vpnpulse_session: str | None = Cookie(default=None)):
+        require_session(vpnpulse_session, "admin")
+        result = store.batch_status(batch_id)
+        if not result:
+            raise HTTPException(status_code=404, detail={"code": "BATCH_NOT_FOUND"})
+        return result
+
+    @app.post("/api/v1/admin/profile-batches/{batch_id}/run")
+    def run_profile_batch(batch_id: str, vpnpulse_session: str | None = Cookie(default=None)):
+        session = require_session(vpnpulse_session, "admin")
+        actor = session.identity.member_id or "admin-session"
+        if profile_service is None or not profile_service.preprovisioning_enabled():
+            raise HTTPException(status_code=503, detail={"code": "PREPROVISIONING_DISABLED"})
+        try:
+            result = profile_service.run_reality_batch(batch_id, actor=actor)
+        except ProfileServiceError as error:
+            raise HTTPException(status_code=404, detail={"code": error.code.upper()}) from error
+        store.audit(actor=actor, role="admin", action="profile_batch.run",
+                    target_type="profile_batch", target_id=batch_id,
+                    details={"processed": result.get("processed", 0), "counts": result.get("counts", {})},
+                    now=now())
+        return result
+
+    @app.post("/api/v1/admin/profile-batches/{batch_id}/owner-bundle", status_code=201)
+    def create_owner_bundle(batch_id: str, response: Response,
+                            vpnpulse_session: str | None = Cookie(default=None)):
+        session = require_session(vpnpulse_session, "admin")
+        actor = session.identity.member_id or "admin-session"
+        response.headers["Cache-Control"] = "no-store, max-age=0"
+        response.headers["Pragma"] = "no-cache"
+        if profile_service is None or not profile_service.preprovisioning_enabled():
+            raise HTTPException(status_code=503, detail={"code": "PREPROVISIONING_DISABLED"})
+        try:
+            result = profile_service.create_owner_bundle(
+                batch_id, actor=actor)
+        except ProfileServiceError as error:
+            raise HTTPException(status_code=409, detail={"code": error.code.upper()}) from error
+        store.audit(actor=actor, role="admin", action="owner_bundle.create",
+                    target_type="owner_bundle", target_id=result["id"],
+                    details={"files": result["files"]}, now=now())
+        return result
+
+    @app.post("/api/v1/admin/servers/{server_id}/profile-artifacts:refresh")
+    def refresh_profile_artifacts(server_id: str,
+                                  vpnpulse_session: str | None = Cookie(default=None)):
+        session = require_session(vpnpulse_session, "admin")
+        actor = session.identity.member_id or "admin-session"
+        if profile_service is None or not profile_service.preprovisioning_enabled():
+            raise HTTPException(status_code=503, detail={"code": "PREPROVISIONING_DISABLED"})
+        try:
+            result = profile_service.refresh_reality_artifacts(server_id)
+        except ProfileServiceError as error:
+            raise HTTPException(status_code=409, detail={"code": error.code.upper()}) from error
+        store.audit(actor=actor, role="admin", action="profile_artifacts.refresh",
+                    target_type="server", target_id=server_id,
+                    details={key: result[key] for key in ("endpoint_revision", "updated", "skipped", "failed")},
+                    now=now())
+        return result
+
+    @app.get("/api/v1/admin/owner-bundles/{bundle_id}")
+    def owner_bundle_status(bundle_id: str, vpnpulse_session: str | None = Cookie(default=None)):
+        require_session(vpnpulse_session, "admin")
+        result = store.owner_bundle(bundle_id, now=now())
+        if not result:
+            raise HTTPException(status_code=404, detail={"code": "OWNER_BUNDLE_NOT_FOUND"})
+        return {key: value for key, value in result.items() if key != "storage_key"}
+
+    @app.get("/api/v1/admin/owner-bundles/{bundle_id}/file")
+    def download_owner_bundle(bundle_id: str, vpnpulse_session: str | None = Cookie(default=None)):
+        require_session(vpnpulse_session, "admin")
+        record = store.owner_bundle(bundle_id, now=now())
+        if not record or record["state"] != "ready" or profile_service is None \
+                or profile_service.owner_bundle_store is None:
+            raise HTTPException(status_code=404, detail={"code": "OWNER_BUNDLE_NOT_FOUND"})
+        try:
+            content = profile_service.owner_bundle_store.read_encrypted(record["storage_key"])
+        except OwnerBundleError as error:
+            raise HTTPException(status_code=503, detail={"code": "OWNER_BUNDLE_UNAVAILABLE"}) from error
+        return Response(content=content, media_type="application/octet-stream", headers={
+            "Cache-Control": "no-store, max-age=0", "Pragma": "no-cache",
+            "Content-Disposition": f'attachment; filename="vpn-pulse-{bundle_id}.vpnbundle"',
+            "X-Content-Type-Options": "nosniff",
+        })
+
+    @app.delete("/api/v1/admin/owner-bundles/{bundle_id}", status_code=204)
+    def delete_owner_bundle(bundle_id: str, vpnpulse_session: str | None = Cookie(default=None)):
+        session = require_session(vpnpulse_session, "admin")
+        actor = session.identity.member_id or "admin-session"
+        storage_key = store.delete_owner_bundle(bundle_id, now=now())
+        if storage_key is None:
+            raise HTTPException(status_code=404, detail={"code": "OWNER_BUNDLE_NOT_FOUND"})
+        if profile_service and profile_service.owner_bundle_store:
+            profile_service.owner_bundle_store.delete(storage_key)
+        store.audit(actor=actor, role="admin", action="owner_bundle.delete",
+                    target_type="owner_bundle", target_id=bundle_id, now=now())
+        return Response(status_code=204)
 
     @app.get("/api/v1/admin/members", response_model=schemas.AdminMembers)
     def admin_members(q: str | None = None, preset: str = "all", membership_state: str | None = None,

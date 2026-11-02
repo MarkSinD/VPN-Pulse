@@ -16,6 +16,7 @@ from vpnpulse import __version__
 from vpnpulse.cli.common import CliError, Output, config_path_of, load_public_config, migrations_dir, resolve_db
 
 DB_MEMBER = "data/vpnpulse.sqlite3"
+ARTIFACTS_MEMBER = "profile-artifacts"
 
 
 def add_parsers(commands, parents) -> None:
@@ -64,6 +65,27 @@ def _secret_roots(config: dict, config_path: Path) -> list[Path]:
     return existing
 
 
+def _artifact_root(config_path: Path) -> Path | None:
+    deployment_file = config_path.parent / "secrets" / "access-deployment.json"
+    if not deployment_file.is_file():
+        return None
+    try:
+        deployment = json.loads(deployment_file.read_text(encoding="utf-8"))
+        artifact = deployment.get("artifact_store") or {}
+        if artifact.get("enabled") is not True:
+            return None
+        root = Path(artifact["root"])
+        root = root if root.is_absolute() else config_path.parent / root
+        root = root.resolve()
+    except (OSError, json.JSONDecodeError, KeyError, TypeError) as error:
+        raise CliError("access artifact store configuration is invalid") from error
+    if root == Path(root.anchor) or root == config_path.parent.resolve():
+        raise CliError("access artifact store root is too broad")
+    if not root.is_dir():
+        raise CliError(f"access artifact store root not found: {root}")
+    return root
+
+
 def command_backup(args: argparse.Namespace, out: Output) -> int:
     if args.keep < 1:
         raise CliError("--keep must be at least 1")
@@ -94,6 +116,14 @@ def command_backup(args: argparse.Namespace, out: Output) -> int:
         roots = _secret_roots(config, config_path)
         if roots:
             shutil.copytree(roots[0], stage / "secrets")
+        artifact_root = _artifact_root(config_path)
+        if artifact_root is not None:
+            try:
+                inside_secrets = bool(roots and artifact_root.is_relative_to(roots[0]))
+            except ValueError:
+                inside_secrets = False
+            if not inside_secrets:
+                shutil.copytree(artifact_root, stage / ARTIFACTS_MEMBER)
         run_env = config_path.parent / "run.env"
         if run_env.is_file():
             shutil.copy2(run_env, stage / "run.env")
@@ -196,6 +226,19 @@ def command_restore(args: argparse.Namespace, out: Output) -> int:
             shutil.copy2(stage / DB_MEMBER, args.into / DB_MEMBER)
             if (stage / "secrets").exists():
                 shutil.copytree(stage / "secrets", args.into / "secrets")
+            if (stage / ARTIFACTS_MEMBER).exists():
+                shutil.copytree(stage / ARTIFACTS_MEMBER, args.into / ARTIFACTS_MEMBER)
+                deployment_file = args.into / "secrets" / "access-deployment.json"
+                if deployment_file.is_file():
+                    deployment = json.loads(deployment_file.read_text(encoding="utf-8"))
+                    artifact = deployment.get("artifact_store") or {}
+                    artifact["root"] = str((args.into / ARTIFACTS_MEMBER).resolve())
+                    key = Path(str(artifact.get("key_file") or ""))
+                    candidate = args.into / "secrets" / key.name
+                    if candidate.is_file():
+                        artifact["key_file"] = str(candidate.resolve())
+                    deployment["artifact_store"] = artifact
+                    deployment_file.write_text(json.dumps(deployment, indent=2) + "\n", encoding="utf-8")
             if (stage / "run.env").exists():
                 shutil.copy2(stage / "run.env", args.into / "run.env")
             _secure_layout(args.into)
@@ -214,11 +257,26 @@ def command_restore(args: argparse.Namespace, out: Output) -> int:
             if destination.exists():
                 shutil.copy2(destination, destination.with_name(destination.name + f".bak-{stamp}"))
             shutil.copy2(source, destination)
+        # A stopped SQLite service may still leave WAL/SHM sidecars behind.  If
+        # they are kept next to the restored main file, SQLite can replay the
+        # pre-restore state over the verified backup on the next open.
+        for suffix in ("-wal", "-shm"):
+            sidecar = db_path.with_name(db_path.name + suffix)
+            if sidecar.exists():
+                shutil.copy2(sidecar, sidecar.with_name(sidecar.name + f".bak-{stamp}"))
+                sidecar.unlink()
         if (stage / "secrets").exists():
             if secrets_path.exists():
                 shutil.copytree(secrets_path, secrets_path.with_name(secrets_path.name + f".bak-{stamp}"))
                 shutil.rmtree(secrets_path)
             shutil.copytree(stage / "secrets", secrets_path)
+        restored_artifact_root = _artifact_root(config_path)
+        if (stage / ARTIFACTS_MEMBER).exists() and restored_artifact_root is not None:
+            if restored_artifact_root.exists():
+                shutil.copytree(restored_artifact_root,
+                                restored_artifact_root.with_name(restored_artifact_root.name + f".bak-{stamp}"))
+                shutil.rmtree(restored_artifact_root)
+            shutil.copytree(stage / ARTIFACTS_MEMBER, restored_artifact_root)
         _secure_layout(config_path.parent, explicit_db=db_path)
         _integrity(db_path)
         out.line(f"restored config, database and secrets; integrity_check: ok; backups end in .bak-{stamp}")
@@ -227,7 +285,7 @@ def command_restore(args: argparse.Namespace, out: Output) -> int:
 
 
 def _secure_layout(base: Path, explicit_db: Path | None = None) -> None:
-    for directory in (base / "data", base / "secrets"):
+    for directory in (base / "data", base / "secrets", base / ARTIFACTS_MEMBER):
         if directory.exists():
             os.chmod(directory, 0o700)
     files = [base / "config.yaml", base / "run.env"]
@@ -237,6 +295,8 @@ def _secure_layout(base: Path, explicit_db: Path | None = None) -> None:
         files.append(base / DB_MEMBER)
     if (base / "secrets").exists():
         files.extend(p for p in (base / "secrets").rglob("*") if p.is_file())
+    if (base / ARTIFACTS_MEMBER).exists():
+        files.extend(p for p in (base / ARTIFACTS_MEMBER).rglob("*") if p.is_file())
     for path in files:
         if path.exists():
             os.chmod(path, 0o600)

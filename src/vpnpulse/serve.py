@@ -17,6 +17,7 @@ from fastapi import FastAPI
 from fastapi.responses import RedirectResponse
 from vpnpulse.api import create_app
 from vpnpulse.api.static import AppFiles
+from vpnpulse.artifact_store import ArtifactStoreError, EncryptedArtifactStore
 from vpnpulse.cli.common import CliError, contracts_dir, load_public_config, open_database, repo_root, resolve_db
 from vpnpulse.storage import SqliteReadModel, SqliteStore
 from vpnpulse.profile_service import ProfileService, SshProvisioner
@@ -68,7 +69,17 @@ def build_app(config_path: Path, *, now=None, opener=None) -> FastAPI:
             deployment = json.loads(deployment_file.read_text(encoding="utf-8"))
         except (json.JSONDecodeError, OSError) as error:
             raise CliError(f"access deployment {deployment_file}: invalid") from error
-        profile_service = ProfileService(store, config, deployment, SshProvisioner(deployment))
+        artifact_store = None
+        artifact_cfg = deployment.get("artifact_store") or {}
+        if artifact_cfg.get("enabled") is True:
+            try:
+                root = Path(artifact_cfg["root"])
+                key_file = Path(artifact_cfg["key_file"])
+                artifact_store = EncryptedArtifactStore.from_key_file(root, key_file)
+            except (KeyError, TypeError, ArtifactStoreError) as error:
+                raise CliError("access artifact store: invalid or unavailable") from error
+        profile_service = ProfileService(
+            store, config, deployment, SshProvisioner(deployment), artifact_store=artifact_store)
     app_cfg = config.get("app") or {}
     access_request_notifier = None
     if token and telegram.get("admin_chat_id"):
