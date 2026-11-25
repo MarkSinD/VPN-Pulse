@@ -1,0 +1,14 @@
+* { box-sizing: border-box }
+:root { color-scheme: light dark; font: 110%/1.5 system-ui,sans-serif }
+body { margin: 0 }
+main { max-width: 38rem; padding: 1.25rem; margin: auto }
+header, .actions, form { display: flex; flex-wrap: wrap; align-items: center; gap: .75rem }
+header { justify-content: space-between }
+h1 { font-size: 1.65rem }
+h2 { font-size: 1.15rem; overflow-wrap: anywhere }
+article { border-top: 1px solid GrayText; padding: .8rem 0 }
+input,button,.action { font: inherit; padding: .55rem .85rem; max-width: 100% }
+button,.action { cursor: pointer }
+#message:empty { display: none }
+details { margin: 1.5rem 0 }
+summary { cursor: pointer }

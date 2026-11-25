@@ -23,7 +23,7 @@ UNIT_DIR="${VPN_PULSE_UNIT_DIR:-/etc/systemd/system}"
 CADDY_DIR="${VPN_PULSE_CADDY_DIR:-/etc/caddy}"
 PORT=8765
 KEEP_RELEASES=3
-RELEASE_PATHS=(src contracts migrations i18n fixtures docs/prototypes deploy pyproject.toml requirements.lock README.md LICENSE install.sh)
+RELEASE_PATHS=(src contracts migrations i18n web/account fixtures docs/prototypes deploy pyproject.toml requirements.lock README.md LICENSE install.sh)
 
 DRY=0; YES=0; NO_SYSTEMD=0; NO_CADDY=0; DEMO_DATA=0; PURGE=0
 LANGUAGE=""; TIMEZONE=""; CONTACT_URL=""; DOMAIN=""; GROUP_ID=""; ADMIN_ID=""; TOKEN_FILE=""; TOKEN_STDIN=0

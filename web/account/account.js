@@ -1,0 +1,119 @@
+'use strict';
+const base = '/api/v1/browser';
+const view = document.querySelector('#view');
+const message = document.querySelector('#message');
+let lang = navigator.language.startsWith('en') ? 'en' : 'ru';
+let words, timer;
+let token = location.hash.slice(1);
+const say = key => { message.textContent = words[key] || words.error; };
+const el = (tag, text) => Object.assign(document.createElement(tag), {textContent: text || ''});
+async function api(path, method = 'GET', body, headers = {}) {
+  const r = await fetch(base + path, {method, credentials: 'same-origin', cache: 'no-store',
+    headers: {...headers, ...(body ? {'Content-Type': 'application/json'} : {})},
+    body: body ? JSON.stringify(body) : undefined});
+  if (!r.ok) {
+    const problem = await r.json().catch(() => ({}));
+    throw Object.assign(new Error('request'), {status: r.status, code: problem.code});
+  }
+  return r.status === 204 ? null : r.json();
+}
+function action(label, fn) {
+  const b = el('button', words[label]);
+  b.type = 'button';
+  b.onclick = async () => {
+    b.disabled = true;
+    message.textContent = '';
+    try { await fn(); } catch (e) { failure(e); }
+    finally { b.disabled = false; }
+  };
+  return b;
+}
+function failure(e) {
+  if (e.status === 401) { login(); say('expired'); }
+  else if (e.code === 'INVITATION_UNAVAILABLE') say('invalid');
+  else if (e.status === 429) say('wait');
+  else if (e.status === 403) say('denied');
+  else if (e.code === 'DEVICE_LIMIT') say('limit');
+  else say('error');
+}
+function login() {
+  clearTimeout(timer);
+  view.replaceChildren(el('p', words[token ? 'invite' : 'needLink']));
+  if (token) view.append(action('enter', async () => {
+    history.replaceState(null, '', location.pathname);
+    await api('/session', 'POST', {token});
+    token = '';
+    await refresh();
+  }));
+}
+async function refresh() {
+  clearTimeout(timer);
+  if (token) { login(); return; }
+  const {devices, limit} = await api('/devices');
+  view.replaceChildren(el('h2', words.devices));
+  let pending = false;
+  for (const d of devices.filter(x => !x.revoked_at)) {
+    const card = el('article');
+    const actions = el('div'); actions.className = 'actions';
+    card.append(el('h2', d.name), actions);
+    const path = '/devices/' + encodeURIComponent(d.id);
+    if (['applied','connected','delivered'].includes(d.profile_state) && d.artifact_id) {
+      const link = el('a', words[d.downloaded ? 'again' : 'download']);
+      link.href = base + path + '/file'; link.className = 'action';
+      link.onclick = () => { setTimeout(() => refresh().catch(failure), 1500); };
+      actions.append(link);
+    } else if (['reserved','needs_review','revoking'].includes(d.profile_state)) {
+      actions.append(el('span', words[d.profile_state === 'reserved' ? 'preparing' : 'checking']));
+      pending = true;
+    } else {
+      if (d.profile_state === 'failed') card.append(el('p', words.failed));
+      actions.append(action(d.profile_state === 'failed' ? 'retry' : 'get', async () => {
+        say('preparing');
+        // Keep the same request ID until a definite response (a lost response is safe to retry).
+        const slot = 'issue.' + d.id;
+        const id = sessionStorage.getItem(slot) || crypto.randomUUID();
+        sessionStorage.setItem(slot, id);
+        try { await api(path + '/profile', 'POST', null, {'Idempotency-Key': id}); }
+        catch (e) { if (e.code !== 'DEVICE_ALREADY_HAS_PROFILE') throw e; }
+        sessionStorage.removeItem(slot);
+        message.textContent = '';
+        await refresh();
+      }));
+    }
+    actions.append(action('revoke', async () => {
+      if (!confirm(words.confirm + ' ' + d.name + '?')) return;
+      say('checking');
+      const result = await api(path, 'DELETE');
+      say(result.state === 'needs_review' ? 'revoking' : 'removed');
+      await refresh();
+    }));
+    view.append(card);
+  }
+  if (devices.filter(x => !x.revoked_at).length < limit) {
+    const form = el('form');
+    const input = el('input'); input.id = 'device-name'; input.required = true; input.maxLength = 64;
+    const label = el('label', words.name); label.htmlFor = input.id;
+    const add = el('button', words.add); add.type = 'submit';
+    form.append(label, input, add);
+    form.onsubmit = async e => {
+      e.preventDefault(); add.disabled = true;
+      try { await api('/devices', 'POST', {name: input.value}); await refresh(); }
+      catch (err) { failure(err); } finally { add.disabled = false; }
+    };
+    view.append(form);
+  }
+  const help = el('details'); help.append(el('summary', words.help));
+  for (const os of ['android','iphone','windows']) help.append(el('p', words[os]));
+  view.append(help, action('logout', async () => { await api('/session', 'DELETE'); login(); }));
+  if (pending) timer = setTimeout(() => refresh().catch(failure), 5000);
+}
+async function start() {
+  words = await (await fetch('/account/strings/' + lang)).json();
+  document.documentElement.lang = lang;
+  document.title = document.querySelector('#title').textContent = words.title;
+  document.querySelector('#lang').textContent = lang === 'ru' ? 'EN' : 'RU';
+  message.textContent = '';
+  try { await refresh(); } catch (e) { if (e.status === 401) login(); else failure(e); }
+}
+document.querySelector('#lang').onclick = () => { lang = lang === 'ru' ? 'en' : 'ru'; start(); };
+start();

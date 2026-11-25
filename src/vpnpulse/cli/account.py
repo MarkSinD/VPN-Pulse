@@ -27,7 +27,7 @@ def run(args, out):
     if not path:
         raise CliError("--config PATH is required")
     config = load_public_config(path)
-    db = open_database(resolve_db(getattr(args, "db", None), config))
+    db = open_database(resolve_db(args, config))
     try:
         store = SqliteStore(db, analytics_schema=contracts_dir() / "analytics-events.schema.json", config=config)
         access = BrowserAccess(store, config.get("access", {}).get("browser_server_id"))
