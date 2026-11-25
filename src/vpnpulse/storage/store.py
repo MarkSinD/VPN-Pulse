@@ -1,4 +1,4 @@
-"""SqliteStore â€” everything the API writes, in the database (no in-memory state in the app).
+"""SqliteStore — everything the API writes, in the database (no in-memory state in the app).
 
 - web sessions: `web_sessions` keyed by the SHA-256 of the cookie token; the Telegram user id is
   stored only as a peppered hash
@@ -91,7 +91,7 @@ def _unique_conflict(error: sqlite3.IntegrityError, *columns: str) -> bool:
 def sync_servers(connection: sqlite3.Connection, config: dict, now: datetime | None = None) -> None:
     """Mirror config servers/protocols into the tables that reference them (config stays the source of truth).
 
-    Idempotent; a server that left the configuration is disabled, never deleted â€” its history stays.
+    Idempotent; a server that left the configuration is disabled, never deleted — its history stays.
     """
     now = now or datetime.now(UTC)
     configured = {s["id"] for s in config.get("servers", [])}
@@ -1109,7 +1109,9 @@ class SqliteStore:
                       a.storage_key,a.sha256,a.size_bytes,a.filename,a.media_type,a.telegram_file_id,
                       a.created_at,a.updated_at
                  FROM profile_artifacts a JOIN vpn_profiles p ON p.id=a.profile_id
-                WHERE a.profile_id=? AND a.state='ready'""" + owner,
+                WHERE a.profile_id=? AND a.state='ready' AND (p.device_id IS NULL OR
+                  (p.state IN ('applied','delivered','connected') AND EXISTS (
+                      SELECT 1 FROM devices d WHERE d.id=p.device_id AND d.revoked_at IS NULL)))""" + owner,
             tuple(parameters),
         ).fetchone()
         if not row:
@@ -1803,7 +1805,7 @@ class SqliteStore:
         targets = [{"id": s["id"], "checks": PROBE_CHECKS.get(kind, [])} for s in self.config.get("servers", []) if s.get("enabled", True) and s["id"] != via_server_id]
         return {"schema_version": 1, "interval_seconds": int(monitoring.get("pc_target_interval_seconds", 60)), "targets": targets}
 
-    # ---------- reports â†’ observations ----------
+    # ---------- reports → observations ----------
     def accept_report(self, probe: dict, payload: dict, now: datetime | None = None) -> tuple[bool, int]:
         """Store one report idempotently. Returns (duplicate, observations written)."""
         now = now or self.now()

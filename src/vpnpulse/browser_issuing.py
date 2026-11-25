@@ -1,0 +1,191 @@
+"""Durable, device-scoped issuance. Only the encrypted attachment contains client secrets."""
+from __future__ import annotations
+
+import base64
+import ipaddress
+import re
+import threading
+import uuid
+from urllib.parse import urlsplit
+
+from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
+from cryptography.hazmat.primitives.serialization import Encoding, NoEncryption, PrivateFormat, PublicFormat
+
+from vpnpulse.access_policy import issuance_decision
+from vpnpulse.artifact_store import ArtifactIdentity
+from vpnpulse.profile_service import ProfileServiceError
+from vpnpulse.storage.store import _iso
+
+
+FIELDS = ("MTU", "Jc", "Jmin", "Jmax", "S1", "S2", "S3", "S4", "H1", "H2", "H3", "H4",
+          "HeaderProtectionKey", "ContentPaddingAddition")
+
+
+def scalar(value, field):
+    if not isinstance(value, (str, int)) or not re.fullmatch(r"[A-Za-z0-9+./:=_-]{1,256}", str(value)):
+        raise ProfileServiceError("invalid_config_" + field)
+    return str(value)
+
+
+def key32(value, field):
+    try:
+        if len(base64.b64decode(value, validate=True)) == 32:
+            return value
+    except (TypeError, ValueError):
+        pass
+    raise ProfileServiceError("invalid_" + field)
+
+
+def settings(server):
+    extra = server.get("profile") or {}
+    interface = {k: scalar(extra.get(k), k) for k in FIELDS}
+    public = key32(server.get("server_public_key"), "server_public_key")
+    try:
+        endpoint = server["endpoint"]
+        location = urlsplit("//" + endpoint)
+        if not re.fullmatch(r"(?:[a-zA-Z0-9.-]+|\[[a-fA-F0-9:]+\]):[0-9]+", endpoint) or not location.port:
+            raise ValueError
+        dns = server["dns"]
+        if not isinstance(dns, list) or not dns:
+            raise ValueError
+        interface["DNS"] = ", ".join(str(ipaddress.ip_address(x)) for x in dns)
+        allowed = extra["allowed_ips"]
+        routes = allowed.split(",") if isinstance(allowed, str) else allowed
+        if not routes:
+            raise ValueError
+        routes = ", ".join(str(ipaddress.ip_network(x.strip())) for x in routes)
+        keepalive = int(extra["persistent_keepalive"])
+        if not 0 <= keepalive <= 65535:
+            raise ValueError
+        pool = server["addresses"]
+        if not isinstance(pool, list) or not pool:
+            raise ValueError
+        for address in pool:
+            if ipaddress.IPv4Interface(address).network.prefixlen != 32:
+                raise ValueError
+        prefix = ipaddress.IPv6Network(server["ula_prefix"]) if "ula_prefix" in server else None
+        if prefix and (prefix.prefixlen > 96 or not prefix.subnet_of(ipaddress.IPv6Network("fc00::/7"))):
+            raise ValueError
+    except (ValueError, KeyError, TypeError, AttributeError):
+        raise ProfileServiceError("invalid_endpoint_dns_routes_pool_or_ula") from None
+    return interface, {"PublicKey": public, "Endpoint": endpoint, "AllowedIPs": routes,
+                       "PersistentKeepalive": str(keepalive)}, prefix, scalar(server.get("endpoint_revision"), "endpoint_revision")
+
+
+def render(private, address, psk, interface, peer, prefix):
+    if prefix:
+        ip = int(ipaddress.IPv4Interface(address).ip)
+        address += ", " + str(ipaddress.IPv6Address(int(prefix.network_address) | ip)) + "/128"
+    sections = (("Interface", {"PrivateKey": private, "Address": address, **interface}),
+                ("Peer", {**peer, "PresharedKey": key32(psk, "preshared_key")}))
+    return "\n\n".join("\n".join([f"[{title}]", *(f"{k} = {v}" for k, v in values.items())])
+                       for title, values in sections).encode() + b"\n"
+
+
+class BrowserIssuer:
+    def __init__(self, service):
+        self.service = service
+        self.store = service.store
+        # One API process. Maintenance cannot compensate an in-flight call in this process.
+        self.lock = threading.RLock()
+
+    def operation(self, member, operation):
+        row = self.store.db.execute(
+            """SELECT o.id,o.state,p.id,p.device_id,p.server_id FROM profile_operations o
+               JOIN vpn_profiles p ON p.id=o.profile_id WHERE o.id=? AND p.member_id=?
+               AND p.device_id IS NOT NULL""", (operation, member)).fetchone()
+        if not row:
+            raise ProfileServiceError("not_found")
+        return dict(zip(("operation_id", "state", "profile_id", "device_id", "server_id"), row))
+
+    def issue(self, member, device, server_id, idem):
+        with self.lock:
+            cfg = self.service.config
+            decision = issuance_decision(cfg, server_id)
+            server_cfg = next((s for s in cfg.get("servers", []) if s["id"] == server_id), {})
+            if not decision.allowed or (server_cfg.get("access") or {}).get("issuance_admin_only"):
+                raise ProfileServiceError("issuance_disabled")
+            if self.service.is_preprovisioned_reality(server_id) or self.service.artifact_store is None:
+                raise ProfileServiceError("artifact_unavailable")
+            if not self.store.db.execute("SELECT id FROM devices WHERE id=? AND member_id=? AND revoked_at IS NULL",
+                                         (device, member)).fetchone():
+                raise ProfileServiceError("not_found")
+            server = self.service.deployment.get("servers", {}).get(server_id, {})
+            interface, peer, prefix, revision = settings(server)
+            secret = X25519PrivateKey.generate()
+            public = base64.b64encode(secret.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)).decode()
+            try:
+                reservation = self.store.reserve_profile(member, server_id, public, server["addresses"],
+                                                         idempotency_key=idem, device_id=device)
+            except ValueError as error:
+                raise ProfileServiceError(str(error).replace(" ", "_")) from None
+            op, profile = reservation["operation_id"], reservation["profile_id"]
+            if reservation["replayed"]:
+                if not op:
+                    raise ProfileServiceError("device_already_has_profile")
+                return self.operation(member, op)
+            self.store.set_profile_operation(op, "applying")
+            try:
+                result = self.service.provisioner.issue(server_id=server_id, public_key=public,
+                                                        address=reservation["address"], idempotency_key=idem)
+                private = base64.b64encode(secret.private_bytes(Encoding.Raw, PrivateFormat.Raw, NoEncryption())).decode()
+                content = render(private, reservation["address"], result["preshared_key"], interface, peer, prefix)
+                identity = ArtifactIdentity(profile, member, server_id, 1, revision)
+                blob = self.service.artifact_store.put(identity, content)
+                artifact = self.store.add_profile_artifact(profile, version=1, endpoint_revision=revision,
+                    filename=f"key-{profile[:8]}.conf", media_type="application/octet-stream", **blob)
+                if not self.store.mark_profile_artifact_ready(artifact, op):
+                    raise ProfileServiceError("artifact_unavailable")
+            except Exception:
+                self._remove(op, profile, server_id, public, "issue")
+            return self.operation(member, op)
+
+    def _remove(self, op, profile, server, public, action):
+        self.store.set_profile_operation(op, "needs_review", error_code="REMOVAL_PENDING")
+        try:
+            result = self.service.provisioner.revoke(server_id=server, public_key=public,
+                                                     idempotency_key="remove-" + op)
+            if result.get("ok") is not True or result.get("dry_run"):
+                return False
+            # Verify independently, including deployments still using an older SSH helper.
+            observed = self.service.provisioner.inspect(server_id=server)
+            import hashlib
+            fp = hashlib.sha256(public.encode()).hexdigest()[:12]
+            if (observed.get("live_checked") is not True or not isinstance(observed.get("fingerprints"), list)
+                    or not isinstance(observed.get("live_fingerprints"), list)
+                    or fp in observed["fingerprints"] or fp in observed["live_fingerprints"]):
+                return False
+        except Exception:
+            return False
+        if action == "issue":
+            self.store.fail_profile_issue(op, error_code="ISSUE_FAILED")
+        else:
+            self.store.release_profile(profile)
+            self.store.set_profile_operation(op, "completed")
+        return True
+
+    def recover(self):
+        with self.lock:
+            rows = self.store.db.execute(
+                """SELECT o.id,p.id,p.server_id,p.public_key,o.operation FROM profile_operations o
+                   JOIN vpn_profiles p ON p.id=o.profile_id WHERE p.device_id IS NOT NULL
+                   AND o.state IN ('reserved','applying','needs_review')""").fetchall()
+            for row in rows:
+                self._remove(*row)
+            rows = self.store.db.execute(
+                """SELECT p.member_id,p.id,p.server_id,p.public_key FROM vpn_profiles p
+                   JOIN devices d ON d.id=p.device_id WHERE d.revoked_at IS NOT NULL
+                   AND p.state IN ('applied','connected','delivered','revoking')""").fetchall()
+            for member, profile, server, public in rows:
+                reservation = self.store.reserve_profile_revoke(member, profile, idempotency_key="device-" + profile)
+                if reservation["operation_id"]:
+                    self._remove(reservation["operation_id"], profile, server, public, "revoke")
+
+    def revoke_device(self, member, device):
+        with self.lock:
+            with self.store.db:
+                found = self.store.db.execute("UPDATE devices SET revoked_at=COALESCE(revoked_at,?) "
+                    "WHERE id=? AND member_id=?", (_iso(self.store.now()), device, member)).rowcount
+            if not found:
+                raise ProfileServiceError("not_found")
+            self.recover()
