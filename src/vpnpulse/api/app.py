@@ -208,7 +208,10 @@ def create_app(
         sync_servers(store.db, config, now())  # rows that notes, reports and observations reference
     directory = AdminDirectoryRepository(store.db, cursor_secret=store.pepper or bot_token, now=now)
     directory_engine = ((config or {}).get("access") or {}).get("admin_directory_engine", "sql_v2")
-    app = FastAPI(title="VPN Pulse API", version=API_VERSION)
+    from vpnpulse.api.browser import HEADERS, PREFIX, browser_routes
+    browser, lifespan = browser_routes(store, membership, profile_service, limits)
+    app = FastAPI(title="VPN Pulse API", version=API_VERSION, lifespan=lifespan)
+    app.include_router(browser)
     limiter = RateLimiter(now)
     # sessions: members behind one carrier NAT open the app together during an outage — 60, not 20
     limited = {"/api/v1/sessions": 60, "/api/v1/probe/enroll": 20,
@@ -276,6 +279,19 @@ def create_app(
             if not allowed:
                 return raw_problem(request, 429, "RATE_LIMITED", {"Retry-After": str(retry)})
         return await call_next(request)
+
+    @app.middleware("http")
+    async def browser_guards(request: Request, call_next):
+        if not request.url.path.startswith((PREFIX + "/", "/account/")):
+            return await call_next(request)
+        origin = request.headers.get("origin")
+        expected = f"{request.url.scheme}://{request.headers.get('host')}"
+        if request.method not in {"GET", "HEAD", "OPTIONS"} and origin != expected:
+            response = raw_problem(request, 403, "ORIGIN_REJECTED")
+        else:
+            response = await call_next(request)
+        response.headers.update(HEADERS)
+        return response
 
     @app.exception_handler(ReadModelUnavailable)
     async def read_model_unavailable(request: Request, error: ReadModelUnavailable):

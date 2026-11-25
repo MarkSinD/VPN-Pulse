@@ -444,7 +444,7 @@ class SqliteStore:
         if not token:
             return None
         now = now or self.now()
-        row = self.db.execute("SELECT role, expires_at, revoked_at, member_id FROM web_sessions WHERE id_hash = ?", (_sha(token),)).fetchone()
+        row = self.db.execute("SELECT role, expires_at, revoked_at, member_id FROM web_sessions WHERE id_hash = ? AND auth_method='telegram'", (_sha(token),)).fetchone()
         if row is None or row[2] is not None:
             return None
         expires = _dt(row[1])

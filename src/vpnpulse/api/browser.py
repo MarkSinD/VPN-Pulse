@@ -1,0 +1,207 @@
+"""First-profile delivery in a normal browser, independent of bot delivery."""
+from __future__ import annotations
+
+import asyncio
+from contextlib import asynccontextmanager
+import logging
+import re
+from threading import Lock
+
+from fastapi import APIRouter, HTTPException, Request, Response
+from fastapi.responses import JSONResponse
+
+from vpnpulse.api.security import RateLimiter, client_address
+from vpnpulse.artifact_store import ArtifactIdentity, ArtifactStoreError
+from vpnpulse.browser_access import BrowserAccess
+from vpnpulse.browser_issuing import BrowserIssuer
+from vpnpulse.profile_service import ProfileServiceError
+from vpnpulse.storage.store import _iso
+
+PREFIX = "/api/v1/browser"
+COOKIE = "account_session"
+HEADERS = {"Cache-Control": "no-store", "Referrer-Policy": "no-referrer",
+           "X-Content-Type-Options": "nosniff", "X-Robots-Tag": "noindex, nofollow",
+           "Content-Security-Policy": "default-src 'none'; script-src 'self'; style-src 'self'; "
+                                      "connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"}
+
+
+def error(status, code):
+    raise HTTPException(status, detail={"code": code.upper()})
+
+
+def browser_routes(store, membership, service, limits):
+    router = APIRouter(prefix=PREFIX)
+    server = store.config.get("access", {}).get("browser_server_id")
+    access = BrowserAccess(store, server)
+    issuer = BrowserIssuer(service) if service and server else None
+    limiter, limiter_lock = RateLimiter(store.now), Lock()
+
+    def maintenance():
+        issuer.recover()
+        service.process_lifecycle_jobs()
+        service.reconcile_all()
+        # Expired quarantines become reusable in the reservation transaction.
+
+    @asynccontextmanager
+    async def lifespan(app):
+        stop = asyncio.Event()
+
+        async def loop():
+            while not stop.is_set():
+                try:
+                    await asyncio.to_thread(maintenance)
+                except Exception as exc:
+                    logging.getLogger(__name__).error("browser maintenance failed: %s", type(exc).__name__)
+                try:
+                    await asyncio.wait_for(stop.wait(), timeout=60)
+                except TimeoutError:
+                    pass
+
+        task = asyncio.create_task(loop()) if issuer else None
+        try:
+            yield
+        finally:
+            stop.set()
+            if task:
+                await task
+
+    def entitled(member):
+        if not server or not member:
+            return False
+        state = store.db.execute("SELECT membership_state FROM members WHERE id=?", (member,)).fetchone()
+        if not state or state[0] in ("banned", "left"):
+            return False
+        check = getattr(membership, "current_state", None)
+        if check:
+            telegram_id = store.telegram_id_for_member(member)
+            fresh = check(telegram_id) if telegram_id else None
+            if fresh:
+                with store.db:
+                    store.db.execute("UPDATE members SET membership_state=?,updated_at=? WHERE id=? AND "
+                                     "membership_state IN ('unknown','active') AND membership_state<>?",
+                                     (fresh, _iso(store.now()), member, fresh))
+                    if fresh in ("left", "banned"):
+                        store.db.execute("UPDATE web_sessions SET revoked_at=? WHERE member_id=? "
+                                         "AND revoked_at IS NULL", (_iso(store.now()), member))
+                        store.db.execute("""INSERT OR IGNORE INTO access_lifecycle_jobs
+                            (id,member_id,kind,due_at,state,created_at,updated_at)
+                            VALUES (lower(hex(randomblob(16))),?,'revoke_all',?,'pending',?,?)""",
+                            (member, *([_iso(store.now())] * 3)))
+        return access.eligible(member)
+
+    def authenticated(request, *, online=False):
+        token = request.cookies.get(COOKIE, "")
+        member = access.session_member(token)
+        if not member:
+            error(401, "session_expired")
+        if not (entitled(member) if online else access.eligible(member)):
+            error(403, "access_denied")
+        if not access.session_member(token):
+            error(401, "session_expired")
+        return member
+
+    @router.post("/session")
+    def exchange(request: Request, payload: dict):
+        if limits:
+            with limiter_lock:
+                for route, key, capacity in (("source", client_address(request), 30), ("global", "all", 180)):
+                    ok, retry = limiter.allow(route, key, capacity)
+                    if not ok:
+                        return JSONResponse({"code": "RATE_LIMITED"}, status_code=429,
+                                            headers={"Retry-After": str(retry)})
+        token = payload.get("token")
+        member = access.invited(token) if isinstance(token, str) and re.fullmatch(r"[A-Za-z0-9_-]{43}", token) else None
+        session = access.redeem(member, token) if entitled(member) else None
+        if not session:
+            error(403, "invitation_unavailable")
+        response = Response(status_code=204)
+        response.set_cookie(COOKIE, session, max_age=90*86400, secure=True, httponly=True, samesite="lax", path=PREFIX)
+        return response
+
+    @router.delete("/session")
+    def logout(request: Request):
+        store.revoke_session(request.cookies.get(COOKIE))
+        response = Response(status_code=204)
+        response.delete_cookie(COOKIE, path=PREFIX, secure=True, httponly=True, samesite="lax")
+        return response
+
+    @router.get("/devices")
+    def devices(request: Request):
+        return {"devices": access.devices(authenticated(request)), "limit": store.config["access"].get("browser_device_limit", 3)}
+
+    @router.post("/devices", status_code=201)
+    def create_device(request: Request, payload: dict):
+        member = authenticated(request)
+        name = payload.get("name")
+        if not isinstance(name, str):
+            error(422, "invalid_name")
+        try:
+            return {"id": access.add_device(member, name)}
+        except ValueError as exc:
+            error(409 if str(exc) == "device_limit" else 422, str(exc))
+
+    @router.delete("/devices/{device}", status_code=202)
+    def revoke(device: str, request: Request):
+        member = authenticated(request)
+        if not access.mark_revoked(member, device):
+            error(404, "not_found")
+        if issuer:
+            issuer.recover()
+        return {"state": "revoked" if not store.db.execute(
+            "SELECT 1 FROM vpn_profiles WHERE device_id=? AND state NOT IN ('failed','revoked')",
+            (device,)).fetchone() else "needs_review"}
+
+    @router.post("/devices/{device}/profile")
+    def issue(device: str, request: Request):
+        member = authenticated(request, online=True)
+        idem = request.headers.get("Idempotency-Key", "")
+        if not re.fullmatch(r"[A-Za-z0-9_-]{8,96}", idem):
+            error(422, "invalid_idempotency_key")
+        if not issuer:
+            error(503, "issuance_unavailable")
+        if not access.ensure_grant(member):
+            error(403, "access_denied")
+        try:
+            result = issuer.issue(member, device, server, "browser:" + idem)
+        except ProfileServiceError as exc:
+            error(404 if exc.code == "not_found" else 409 if exc.code in
+                  {"idempotency_key_conflict","device_already_has_profile","address_pool_exhausted"} else 503, exc.code)
+        return JSONResponse(result, status_code=201 if result["state"] == "applied" else 202)
+
+    @router.get("/operations/{operation}")
+    def operation_status(operation: str, request: Request):
+        member = authenticated(request)
+        if issuer:
+            try:
+                return issuer.operation(member, operation)
+            except ProfileServiceError:
+                pass
+        error(404, "not_found")
+
+    @router.get("/devices/{device}/file")
+    def download(device: str, request: Request):
+        member = authenticated(request, online=True)
+        row = store.db.execute("""SELECT p.id FROM vpn_profiles p JOIN devices d ON d.id=p.device_id
+            WHERE d.id=? AND d.member_id=? AND d.revoked_at IS NULL AND p.server_id=?
+            AND p.state IN ('applied','connected','delivered')""", (device, member, server)).fetchone()
+        record = store.current_profile_artifact(row[0], member_id=member) if row else None
+        if not record:
+            error(404, "file_unavailable")
+        if not issuer or not service.artifact_store:
+            error(503, "artifact_unavailable")
+        identity = ArtifactIdentity(*(record[k] for k in ("profile_id","member_id","server_id","version","endpoint_revision")))
+        try:
+            data = service.artifact_store.read(record["storage_key"], identity, sha256=record["sha256"],
+                                               size_bytes=record["size_bytes"])
+        except ArtifactStoreError:
+            error(503, "artifact_unavailable")
+        authenticated(request)
+        if not store.current_profile_artifact(row[0], member_id=member):
+            error(404, "file_unavailable")
+        with store.db:
+            store.db.execute("UPDATE vpn_profiles SET delivered_at=COALESCE(delivered_at,?),"
+                             "delivery_state='succeeded' WHERE id=?", (_iso(store.now()), row[0]))
+        return Response(data, media_type="application/octet-stream", headers={
+            "Content-Disposition": f'attachment; filename="{record["filename"]}"'})
+
+    return router, lifespan

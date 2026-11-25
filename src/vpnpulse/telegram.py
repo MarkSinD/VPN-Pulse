@@ -41,24 +41,36 @@ class TelegramMembership:
         self.now = now or (lambda: datetime.now(UTC))
         self._cache: dict[int, tuple[datetime, str | None]] = {}
 
-    def _ask(self, user_id: int) -> str | None:
+    def _status(self, user_id: int):
         query = urllib.parse.urlencode({"chat_id": self.group_chat_id, "user_id": user_id})
         request = urllib.request.Request(f"https://api.telegram.org/bot{self.token}/getChatMember?{query}")
+        with self.opener(request, timeout=self.timeout) as response:
+            payload = json.loads(response.read() or b"{}")
+        if not payload.get("ok"):
+            raise ValueError("membership unavailable")
+        result = payload.get("result") or {}
+        status = result.get("status")
+        if status in MEMBER_STATUSES or (status == "restricted" and result.get("is_member") is True):
+            return "active"
+        if status == "kicked":
+            return "banned"
+        if status in {"restricted", "left"}:
+            return "left"
+        raise ValueError("unknown membership status")
+
+    def current_state(self, user_id: int):
         try:
-            with self.opener(request, timeout=self.timeout) as response:
-                payload = json.loads(response.read() or b"{}")
+            return self._status(user_id)
+        except (OSError, ValueError):
+            return None
+
+    def _ask(self, user_id: int) -> str | None:
+        try:
+            return "member" if self._status(user_id) == "active" else None
         except urllib.error.HTTPError as error:
-            if error.code in (400, 403):  # user not found in the chat or the bot is not in it
+            if error.code in (400, 403):
                 return None
             raise
-        if not payload.get("ok"):
-            return None
-        status = (payload.get("result") or {}).get("status")
-        if status in MEMBER_STATUSES:
-            return "member"
-        if status == "restricted" and (payload.get("result") or {}).get("is_member"):
-            return "member"
-        return None
 
     def role_for(self, telegram_user_id: int) -> str | None:
         if telegram_user_id in self.admin_ids:
