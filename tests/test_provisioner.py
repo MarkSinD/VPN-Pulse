@@ -147,6 +147,35 @@ def test_live_issue_replay_and_revoke_are_atomic(tmp_path):
     assert all(row["clientId"] != KEY2 for row in json.loads((tmp_path / "clientsTable").read_text(encoding="utf-8")))
 
 
+@pytest.mark.parametrize("disk,live", [(False, True), (True, False), (True, True)])
+def test_revoke_repairs_both_copies_and_rechecks_journal(tmp_path, monkeypatch, disk, live):
+    from vpnpulse import provisioner as helper
+    cfg = fixture(tmp_path)
+    cfg["writes_enabled"] = True
+    key = KEY1 if disk else KEY2
+    interface = {key} if live else set()
+    monkeypatch.setattr(helper, "_live_peers", lambda _: [{"peer_id": helper.peer_id(k)} for k in interface])
+    monkeypatch.setattr(helper, "_run_live", lambda cfg, op, k, allowed, psk: interface.discard(k))
+    request = {"operation": "revoke", "public_key": key, "idempotency_key": "remove-test", "dry_run": False}
+    for _ in range(2):
+        assert execute(request, cfg)["ok"]
+        assert key not in interface
+        assert key not in (tmp_path / "awg0.conf").read_text()
+        interface.add(key)
+    interface.clear()
+    with pytest.raises(ProvisionerError, match="already removed"):
+        execute({"operation":"issue","public_key":key,"idempotency_key":"browser:late",
+                 "allowed_ip":"192.0.2.3/32","dry_run":False}, cfg)
+
+
+def test_managed_subnet_rejects_outside_address_before_apply(tmp_path):
+    cfg = fixture(tmp_path)
+    cfg["managed_subnet"] = "192.0.2.0/28"
+    with pytest.raises(ProvisionerError, match="outside managed subnet"):
+        execute({"operation":"issue","public_key":KEY2,"idempotency_key":"browser:outside",
+                 "allowed_ip":"192.0.2.22/32","dry_run":True}, cfg)
+
+
 def test_failed_live_apply_restores_persistent_files(tmp_path):
     fail = tmp_path / "fail.py"; fail.write_text("raise SystemExit(3)\n", encoding="utf-8")
     cfg = fixture(tmp_path, clients=True)

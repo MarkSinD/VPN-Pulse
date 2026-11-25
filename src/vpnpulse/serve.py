@@ -62,7 +62,7 @@ def build_app(config_path: Path, *, now=None, opener=None) -> FastAPI:
     store = SqliteStore(connection, analytics_schema=contracts_dir() / "analytics-events.schema.json",
                         config=config, pepper=token or "vpn-pulse", identity_key=identity_key, now=now)
     profile_service = None
-    if (config.get("access") or {}).get("issuance_enabled") is True:
+    if (config.get("access") or {}).get("issuance_enabled") or (config.get("access") or {}).get("browser_server_id"):
         deployment_file = config_path.parent / "secrets" / "access-deployment.json"
         if not deployment_file.exists():
             raise CliError(f"access deployment {deployment_file}: missing")

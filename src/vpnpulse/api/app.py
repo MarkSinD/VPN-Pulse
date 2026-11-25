@@ -419,7 +419,8 @@ def create_app(
                 availability = "disabled"
             elif access_cfg.get("maintenance") is True:
                 availability = "maintenance"
-            elif (access_cfg.get("issuance_enabled") is not True
+            elif (server["id"] == (config or {}).get("access", {}).get("browser_server_id")
+                  or access_cfg.get("issuance_enabled") is not True
                   or access_cfg.get("issuance_admin_only") is True and session.identity.role != "admin"
                   or profile_service is None):
                 availability = "disabled"
@@ -506,6 +507,8 @@ def create_app(
             raise HTTPException(status_code=403, detail={"code": "SERVER_ISSUANCE_DISABLED"})
         if server is not None and server.get("ru_connectivity") == "unavailable":
             raise HTTPException(status_code=403, detail={"code": "SERVER_ISSUANCE_DISABLED"})
+        if server_id == (config or {}).get("access", {}).get("browser_server_id"):
+            raise HTTPException(status_code=409, detail={"code": "USE_BROWSER_ACCOUNT"})
         if profile_service.is_preprovisioned_reality(server_id):
             raise HTTPException(status_code=409, detail={"code": "PROFILE_ALREADY_PREPARED_OR_PENDING"})
         if not idempotency_key or len(idempotency_key) > 128:

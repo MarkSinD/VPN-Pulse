@@ -1,9 +1,15 @@
+BEGIN IMMEDIATE;
 CREATE TABLE devices (
   id TEXT PRIMARY KEY, member_id TEXT NOT NULL REFERENCES members(id),
   name TEXT NOT NULL CHECK(length(trim(name)) BETWEEN 1 AND 64),
   created_at TEXT NOT NULL, revoked_at TEXT, UNIQUE(id, member_id)
 );
 CREATE INDEX idx_devices_owner ON devices(member_id, revoked_at);
+CREATE TABLE browser_requests (
+  request_key TEXT PRIMARY KEY, member_id TEXT NOT NULL REFERENCES members(id),
+  device_id TEXT NOT NULL REFERENCES devices(id), server_id TEXT NOT NULL REFERENCES servers(id),
+  action TEXT NOT NULL CHECK(action IN ('issue','revoke'))
+);
 CREATE TABLE invitations (
   id TEXT PRIMARY KEY, member_id TEXT NOT NULL REFERENCES members(id),
   token_hash BLOB UNIQUE NOT NULL, created_at TEXT NOT NULL, expires_at TEXT NOT NULL,

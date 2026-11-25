@@ -13,8 +13,8 @@ from cryptography.hazmat.primitives.serialization import Encoding, NoEncryption,
 
 from vpnpulse.access_policy import issuance_decision
 from vpnpulse.artifact_store import ArtifactIdentity
+from vpnpulse.browser_access import BrowserAccess
 from vpnpulse.profile_service import ProfileServiceError
-from vpnpulse.storage.store import _iso
 
 
 FIELDS = ("MTU", "Jc", "Jmin", "Jmax", "S1", "S2", "S3", "S4", "H1", "H2", "H3", "H4",
@@ -38,6 +38,8 @@ def key32(value, field):
 
 def settings(server):
     extra = server.get("profile") or {}
+    if not isinstance(extra, dict):
+        raise ProfileServiceError("invalid_config_profile")
     interface = {k: scalar(extra.get(k), k) for k in FIELDS}
     public = key32(server.get("server_public_key"), "server_public_key")
     try:
@@ -112,6 +114,8 @@ class BrowserIssuer:
                 raise ProfileServiceError("not_found")
             server = self.service.deployment.get("servers", {}).get(server_id, {})
             interface, peer, prefix, revision = settings(server)
+            if not BrowserAccess(self.store, server_id).bind_request(member, device, idem, "issue"):
+                raise ProfileServiceError("idempotency_key_conflict")
             secret = X25519PrivateKey.generate()
             public = base64.b64encode(secret.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)).decode()
             try:
@@ -131,7 +135,7 @@ class BrowserIssuer:
                 private = base64.b64encode(secret.private_bytes(Encoding.Raw, PrivateFormat.Raw, NoEncryption())).decode()
                 content = render(private, reservation["address"], result["preshared_key"], interface, peer, prefix)
                 identity = ArtifactIdentity(profile, member, server_id, 1, revision)
-                blob = self.service.artifact_store.put(identity, content)
+                blob = self.service.artifact_store.put(identity, content, storage_key=uuid.UUID(profile).hex + ".bin")
                 artifact = self.store.add_profile_artifact(profile, version=1, endpoint_revision=revision,
                     filename=f"key-{profile[:8]}.conf", media_type="application/octet-stream", **blob)
                 if not self.store.mark_profile_artifact_ready(artifact, op):
@@ -143,24 +147,14 @@ class BrowserIssuer:
     def _remove(self, op, profile, server, public, action):
         self.store.set_profile_operation(op, "needs_review", error_code="REMOVAL_PENDING")
         try:
-            result = self.service.provisioner.revoke(server_id=server, public_key=public,
-                                                     idempotency_key="remove-" + op)
-            if result.get("ok") is not True or result.get("dry_run"):
-                return False
-            # Verify independently, including deployments still using an older SSH helper.
-            observed = self.service.provisioner.inspect(server_id=server)
-            import hashlib
-            fp = hashlib.sha256(public.encode()).hexdigest()[:12]
-            if (observed.get("live_checked") is not True or not isinstance(observed.get("fingerprints"), list)
-                    or not isinstance(observed.get("live_fingerprints"), list)
-                    or fp in observed["fingerprints"] or fp in observed["live_fingerprints"]):
-                return False
+            self.service.remove_device_peer(server, public, "remove-" + op, profile)
         except Exception:
             return False
+        hours = self.service.config.get("access", {}).get("address_quarantine_hours", 24)
         if action == "issue":
-            self.store.fail_profile_issue(op, error_code="ISSUE_FAILED")
+            self.store.fail_profile_issue(op, error_code="ISSUE_FAILED", quarantine_hours=hours)
         else:
-            self.store.release_profile(profile)
+            self.store.release_profile(profile, quarantine_hours=hours)
             self.store.set_profile_operation(op, "completed")
         return True
 
@@ -180,12 +174,3 @@ class BrowserIssuer:
                 reservation = self.store.reserve_profile_revoke(member, profile, idempotency_key="device-" + profile)
                 if reservation["operation_id"]:
                     self._remove(reservation["operation_id"], profile, server, public, "revoke")
-
-    def revoke_device(self, member, device):
-        with self.lock:
-            with self.store.db:
-                found = self.store.db.execute("UPDATE devices SET revoked_at=COALESCE(revoked_at,?) "
-                    "WHERE id=? AND member_id=?", (_iso(self.store.now()), device, member)).rowcount
-            if not found:
-                raise ProfileServiceError("not_found")
-            self.recover()

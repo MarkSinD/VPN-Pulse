@@ -4,11 +4,14 @@ from __future__ import annotations
 import asyncio
 from contextlib import asynccontextmanager
 import logging
+from html import escape
+import json
 import re
 from threading import Lock
 
 from fastapi import APIRouter, HTTPException, Request, Response
-from fastapi.responses import JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse
+from vpnpulse.cli.common import repo_root
 
 from vpnpulse.api.security import RateLimiter, client_address
 from vpnpulse.artifact_store import ArtifactIdentity, ArtifactStoreError
@@ -38,7 +41,8 @@ def browser_routes(store, membership, service, limits):
 
     def maintenance():
         issuer.recover()
-        service.process_lifecycle_jobs()
+        with issuer.lock:
+            service.process_lifecycle_jobs()
         service.reconcile_all()
         # Expired quarantines become reusable in the reservation transaction.
 
@@ -77,9 +81,14 @@ def browser_routes(store, membership, service, limits):
             fresh = check(telegram_id) if telegram_id else None
             if fresh:
                 with store.db:
-                    store.db.execute("UPDATE members SET membership_state=?,updated_at=? WHERE id=? AND "
+                    changed = store.db.execute("UPDATE members SET membership_state=?,updated_at=? WHERE id=? AND "
                                      "membership_state IN ('unknown','active') AND membership_state<>?",
-                                     (fresh, _iso(store.now()), member, fresh))
+                                     (fresh, _iso(store.now()), member, fresh)).rowcount
+                    if changed:
+                        stamp = _iso(store.now())
+                        store.db.execute("""INSERT INTO membership_events(id,member_id,source,previous_state,
+                            new_state,occurred_at,created_at) VALUES(lower(hex(randomblob(16))),?,'chat_member',?,?,?,?)""",
+                            (member, state[0], fresh, stamp, stamp))
                     if fresh in ("left", "banned"):
                         store.db.execute("UPDATE web_sessions SET revoked_at=? WHERE member_id=? "
                                          "AND revoked_at IS NULL", (_iso(store.now()), member))
@@ -102,15 +111,17 @@ def browser_routes(store, membership, service, limits):
 
     @router.post("/session")
     def exchange(request: Request, payload: dict):
+        token = payload.get("token")
+        member = access.invited(token) if isinstance(token, str) and re.fullmatch(r"[A-Za-z0-9_-]{43}", token) else None
         if limits:
+            # One cheap indexed lookup permits a separate budget for a genuine invitation on a shared NAT.
+            budget = "valid" if member else "attempt"
             with limiter_lock:
                 for route, key, capacity in (("source", client_address(request), 30), ("global", "all", 180)):
-                    ok, retry = limiter.allow(route, key, capacity)
+                    ok, retry = limiter.allow(budget + route, key, capacity)
                     if not ok:
                         return JSONResponse({"code": "RATE_LIMITED"}, status_code=429,
                                             headers={"Retry-After": str(retry)})
-        token = payload.get("token")
-        member = access.invited(token) if isinstance(token, str) and re.fullmatch(r"[A-Za-z0-9_-]{43}", token) else None
         session = access.redeem(member, token) if entitled(member) else None
         if not session:
             error(403, "invitation_unavailable")
@@ -143,6 +154,14 @@ def browser_routes(store, membership, service, limits):
     @router.delete("/devices/{device}", status_code=202)
     def revoke(device: str, request: Request):
         member = authenticated(request)
+        key = request.headers.get("Idempotency-Key")
+        if key is not None:
+            if not re.fullmatch(r"[A-Za-z0-9_-]{8,96}", key):
+                error(422, "invalid_idempotency_key")
+            if not store.db.execute("SELECT 1 FROM devices WHERE id=? AND member_id=?", (device, member)).fetchone():
+                error(404, "not_found")
+            if not access.bind_request(member, device, "browser:" + key, "revoke"):
+                error(409, "idempotency_key_conflict")
         if not access.mark_revoked(member, device):
             error(404, "not_found")
         if issuer:
@@ -181,19 +200,32 @@ def browser_routes(store, membership, service, limits):
     @router.get("/devices/{device}/file")
     def download(device: str, request: Request):
         member = authenticated(request, online=True)
+        if not issuer or not service.artifact_store:
+            error(503, "artifact_unavailable")
+        with issuer.lock:
+            authenticated(request)
+            return device_file(member, device, request)
+
+    def device_file(member, device, request):
         row = store.db.execute("""SELECT p.id FROM vpn_profiles p JOIN devices d ON d.id=p.device_id
             WHERE d.id=? AND d.member_id=? AND d.revoked_at IS NULL AND p.server_id=?
             AND p.state IN ('applied','connected','delivered')""", (device, member, server)).fetchone()
         record = store.current_profile_artifact(row[0], member_id=member) if row else None
         if not record:
             error(404, "file_unavailable")
-        if not issuer or not service.artifact_store:
-            error(503, "artifact_unavailable")
         identity = ArtifactIdentity(*(record[k] for k in ("profile_id","member_id","server_id","version","endpoint_revision")))
         try:
             data = service.artifact_store.read(record["storage_key"], identity, sha256=record["sha256"],
                                                size_bytes=record["size_bytes"])
         except ArtifactStoreError:
+            if "text/html" in request.headers.get("Accept", ""):
+                language = "en" if request.headers.get("Accept-Language", "").lower().startswith("en") else "ru"
+                words = json.loads((repo_root()/"i18n"/f"{language}.json").read_text(encoding="utf-8"))
+                return HTMLResponse(f'<!doctype html><html lang="{language}"><meta charset="utf-8">'
+                    '<meta name="viewport" content="width=device-width, initial-scale=1">'
+                    '<link rel="stylesheet" href="/account/account.css">'
+                    f'<main><h1>{escape(words["account.title"])}</h1><p>{escape(words["account.fileError"])}</p>'
+                    f'<a href="/account/">{escape(words["account.devices"])}</a></main></html>', status_code=503)
             error(503, "artifact_unavailable")
         authenticated(request)
         if not store.current_profile_artifact(row[0], member_id=member):

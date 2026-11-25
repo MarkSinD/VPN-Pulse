@@ -89,6 +89,10 @@ async function refresh() {
     }));
     view.append(card);
   }
+  for (const d of devices.filter(x => x.revoked_at && x.profile_id && !['failed','revoked'].includes(x.profile_state))) {
+    view.append(el('p', d.name + ' · ' + words.revoking));
+    pending = true;
+  }
   if (devices.filter(x => !x.revoked_at).length < limit) {
     const form = el('form');
     const input = el('input'); input.id = 'device-name'; input.required = true; input.maxLength = 64;

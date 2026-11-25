@@ -39,7 +39,9 @@ def fill(template: str, parts: dict[str, str]) -> str:
 
 
 def main() -> int:
-    i18n = "{" + ",".join(f'"{lang}":{minify_json(I18N / f"{lang}.json")}' for lang in ("ru", "en")) + "}"
+    dictionaries = {lang: {k: v for k, v in json.loads(read(I18N / f"{lang}.json")).items()
+                           if not k.startswith("account.")} for lang in ("ru", "en")}
+    i18n = json.dumps(dictionaries, ensure_ascii=False, separators=(",", ":"))
     parts = {
         "TOKENS": read(SRC / "ui-tokens.css"),
         "APP_CSS": read(SRC / "app.css"),

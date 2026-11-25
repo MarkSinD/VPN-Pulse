@@ -24,9 +24,15 @@ class BrowserAccess:
                               "AND revoked_at IS NULL AND expires_at>?", (_sha(token), _iso(self.store.now()))).fetchone()
         return row[0] if row else None
 
+    def explicitly_removed(self, member):
+        last = self.db.execute("""SELECT new_state FROM membership_events WHERE member_id=?
+            AND source IN ('admin_import','chat_member') ORDER BY occurred_at DESC,rowid DESC LIMIT 1""",
+            (member,)).fetchone()
+        return last is not None and last[0] in {"left", "banned"}
+
     def eligible(self, member):
         row = self.db.execute("SELECT membership_state FROM members WHERE id=?", (member,)).fetchone()
-        if not row or row[0] != "active":
+        if not self.server or not row or row[0] != "active" or self.explicitly_removed(member):
             return False
         grant = self.db.execute("SELECT state,valid_until FROM access_grants WHERE member_id=? AND server_id=? "
                                 "ORDER BY created_at DESC,rowid DESC LIMIT 1", (member, self.server)).fetchone()
@@ -38,9 +44,10 @@ class BrowserAccess:
                 and (not denied or denied[0] != "denied"))
 
     def redeem(self, member, token):
-        now, session = self.store.now(), secrets.token_urlsafe(32)
+        session = secrets.token_urlsafe(32)
         with self.db:
             self.db.execute("BEGIN IMMEDIATE")
+            now = self.store.now()
             if not self.eligible(member):
                 return None
             changed = self.db.execute("UPDATE invitations SET used_at=? WHERE token_hash=? AND member_id=? "
@@ -70,6 +77,15 @@ class BrowserAccess:
                 WHERE NOT EXISTS(SELECT 1 FROM access_grants WHERE member_id=? AND server_id=?)""",
                 (str(uuid4()), member, self.server, _sha("browser-membership"), now, now, member, self.server))
         return True
+
+    def bind_request(self, member, device, key, action):
+        with self.db:
+            self.db.execute("""INSERT INTO browser_requests(request_key,member_id,device_id,server_id,action)
+                SELECT ?,member_id,id,?,? FROM devices WHERE id=? AND member_id=?
+                ON CONFLICT(request_key) DO NOTHING""", (key, self.server, action, device, member))
+            row = self.db.execute("SELECT member_id,device_id,server_id,action FROM browser_requests WHERE request_key=?",
+                                  (key,)).fetchone()
+        return row == (member, device, self.server, action)
 
     def devices(self, member):
         rows = self.db.execute("""SELECT d.id,d.name,d.revoked_at,p.id,p.state,o.id,o.state,a.id,

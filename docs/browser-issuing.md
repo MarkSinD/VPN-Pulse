@@ -25,6 +25,7 @@ vpn-pulse account sessions-revoke <member-id> --config <config>
 Select one AWG entry using `access.browser_server_id`. Set `access.browser_device_limit` (default 3).
 Enable member registry, grants, global issuance and server issuance. Disable maintenance and
 admin-only issuance for this entry. Enable auto-grant for group members or create an active grant.
+The selected AWG entry issues new profiles through the device flow. Other Mini App entries keep their existing issuance mode.
 Keep the bot identity key stable. A positive online check confirms group membership; an unavailable
 check uses the stored state. A recorded leave, ban, suspended or revoked grant blocks delivery.
 

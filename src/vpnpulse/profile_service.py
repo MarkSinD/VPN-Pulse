@@ -304,6 +304,23 @@ class ProfileService:
         )
         return status
 
+    def remove_device_peer(self, server_id: str, public_key: str, request_id: str, profile_id: str):
+        result = self.provisioner.revoke(server_id=server_id, public_key=public_key,
+                                         idempotency_key=request_id)
+        if result.get("ok") is not True or result.get("dry_run"):
+            raise ProfileServiceError("removal_unconfirmed")
+        observed = self.provisioner.inspect(server_id=server_id)
+        fp = hashlib.sha256(public_key.encode()).hexdigest()[:12]
+        if (observed.get("live_checked") is not True or not isinstance(observed.get("fingerprints"), list)
+                or not isinstance(observed.get("live_fingerprints"), list)
+                or fp in observed["fingerprints"] or fp in observed["live_fingerprints"]):
+            raise ProfileServiceError("removal_unconfirmed")
+        if self.artifact_store is not None:
+            self.artifact_store.delete(uuid.UUID(profile_id).hex + ".bin")
+            with self.store.db:
+                self.store.db.execute("UPDATE profile_artifacts SET state='deleted' WHERE profile_id=? "
+                                      "AND state<>'deleted'", (profile_id,))
+
     def revoke(self, *, member_id: str, profile_id: str, idempotency_key: str) -> dict:
         try:
             operation = self.store.reserve_profile_revoke(member_id, profile_id, idempotency_key=idempotency_key)
@@ -318,8 +335,14 @@ class ProfileService:
         operation_id = operation["operation_id"]
         self.store.set_profile_operation(operation_id, "applying")
         try:
-            self.provisioner.revoke(server_id=operation["server_id"], public_key=operation["public_key"],
-                                    idempotency_key=idempotency_key)
+            device = self.store.db.execute("SELECT device_id FROM vpn_profiles WHERE id=?", (profile_id,)).fetchone()
+            if device and device[0]:
+                self.remove_device_peer(operation["server_id"], operation["public_key"], "remove-" + operation_id, profile_id)
+            else:
+                result = self.provisioner.revoke(server_id=operation["server_id"], public_key=operation["public_key"],
+                                                 idempotency_key=idempotency_key)
+                if result.get("ok") is not True or result.get("dry_run"):
+                    raise RuntimeError("removal was not confirmed")
         except TimeoutError as error:
             self.store.set_profile_operation(operation_id, "needs_review", error_code="PROVISIONER_TIMEOUT")
             raise ProfileServiceError("provisioner_result_unknown") from error

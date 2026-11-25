@@ -106,9 +106,10 @@ def command_bot(args: argparse.Namespace, out: Output) -> int:
                 if current - last_maintenance < 300:
                     return
                 last_maintenance = current
-                service.process_lifecycle_jobs()
+                if not config["access"].get("browser_server_id"):
+                    service.process_lifecycle_jobs()
+                    service.reconcile_all()
                 service.preprovision_missing_active_members()
-                service.reconcile_all()
                 service.cleanup_orphan_profiles()
     bot = TelegramBot(token, app_url, default_language=(config.get("app") or {}).get("default_language", "ru"),
                       membership_handler=membership_handler, contact_handler=contact_handler,

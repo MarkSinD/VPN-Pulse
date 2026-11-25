@@ -89,8 +89,8 @@ class EncryptedArtifactStore:
             raise ArtifactStoreError("invalid artifact storage key")
         return path
 
-    def put(self, identity: ArtifactIdentity, content: bytes) -> dict:
-        storage_key = secrets.token_hex(16) + ".bin"
+    def put(self, identity: ArtifactIdentity, content: bytes, *, storage_key: str | None = None) -> dict:
+        storage_key = storage_key or secrets.token_hex(16) + ".bin"
         target = self._path(storage_key)
         nonce = secrets.token_bytes(12)
         ciphertext = _MAGIC + nonce + AESGCM(self.key).encrypt(nonce, content, identity.aad())
@@ -106,6 +106,11 @@ class EncryptedArtifactStore:
         os.replace(temporary, target)
         if os.name != "nt":
             os.chmod(target, 0o600)
+            directory = os.open(self.root, os.O_RDONLY)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
         return {"storage_key": storage_key, "sha256": hashlib.sha256(content).hexdigest(),
                 "size_bytes": len(content)}
 
@@ -126,6 +131,8 @@ class EncryptedArtifactStore:
 
     def delete(self, storage_key: str) -> None:
         try:
-            self._path(storage_key).unlink(missing_ok=True)
+            target = self._path(storage_key)
+            target.unlink(missing_ok=True)
+            target.with_suffix(".tmp").unlink(missing_ok=True)
         except OSError as error:
             raise ArtifactStoreError("artifact deletion failed") from error

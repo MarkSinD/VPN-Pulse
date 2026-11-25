@@ -436,6 +436,10 @@ class SqliteStore:
             if (server.get("enabled", True) is False or server.get("ru_connectivity") == "unavailable"
                     or server_access.get("issuance_enabled") is not True or server_access.get("maintenance") is True):
                 continue
+            previous = self.db.execute("SELECT state FROM access_grants WHERE member_id=? AND server_id=? "
+                                       "ORDER BY created_at DESC,rowid DESC LIMIT 1", (member_id, server["id"])).fetchone()
+            if previous and previous[0] in {"revoked", "expired"}:
+                continue
             grants.append(self.grant_access(member_id, server["id"], actor="telegram_group_membership",
                                             reason="telegram_group_membership", now=now))
         return grants
@@ -1077,10 +1081,20 @@ class SqliteStore:
                                     now: datetime | None = None) -> bool:
         now = now or self.now()
         with self.db:
+            if not self.db.in_transaction:
+                self.db.execute("BEGIN IMMEDIATE")
             row = self.db.execute(
                 "SELECT profile_id FROM profile_artifacts WHERE id=? AND state='writing'", (artifact_id,),
             ).fetchone()
             if not row:
+                return False
+            usable = self.db.execute("""SELECT 1 FROM vpn_profiles p WHERE p.id=? AND (p.device_id IS NULL
+                OR (p.state='reserved' AND EXISTS (SELECT 1 FROM profile_operations o WHERE o.profile_id=p.id
+                    AND o.id=? AND o.state='applying') AND EXISTS (SELECT 1 FROM devices d JOIN members m
+                    ON m.id=d.member_id JOIN access_grants g ON g.id=p.grant_id WHERE d.id=p.device_id
+                    AND d.revoked_at IS NULL AND m.membership_state='active' AND g.state='active'
+                    AND (g.valid_until IS NULL OR g.valid_until>?))))""", (row[0], operation_id, _iso(now))).fetchone()
+            if not usable:
                 return False
             self.db.execute(
                 "UPDATE profile_artifacts SET state='superseded',updated_at=? "
@@ -1555,7 +1569,7 @@ class SqliteStore:
             row[1]: {"id": row[0], "created_at": row[2], "state": row[3]}
             for row in self.db.execute(
                 """SELECT id,public_key_fingerprint,created_at,state FROM vpn_profiles
-                   WHERE server_id=? AND state NOT IN ('revoked','failed')""", (server_id,)
+                   WHERE server_id=? AND profile_kind='awg' AND state NOT IN ('revoked','failed')""", (server_id,)
             ).fetchall()
         }
 
@@ -1692,11 +1706,11 @@ class SqliteStore:
                                now: datetime | None = None) -> dict:
         now = now or self.now()
         existing = self.db.execute(
-            "SELECT o.id,o.state,p.server_id,p.public_key,p.state,p.member_id,o.operation,p.profile_kind FROM profile_operations o JOIN vpn_profiles p ON p.id=o.profile_id WHERE o.idempotency_key=?",
+            "SELECT o.id,o.state,p.server_id,p.public_key,p.state,p.member_id,o.operation,p.profile_kind,p.id FROM profile_operations o JOIN vpn_profiles p ON p.id=o.profile_id WHERE o.idempotency_key=?",
             (idempotency_key,),
         ).fetchone()
         if existing:
-            if existing[5] != member_id or existing[6] != "revoke":
+            if existing[5] != member_id or existing[6] != "revoke" or existing[8] != profile_id:
                 raise ValueError("idempotency key conflict")
             if existing[7] == "reality":
                 raise ValueError("reality revoke disabled")

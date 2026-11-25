@@ -2,7 +2,7 @@ openapi: 3.1.0
 info:
   title: VPN Pulse API
   version: 2.4.0
-  description: Closed Telegram Mini App and probe API. Unknown values are null, never zero.
+  description: Browser account, Telegram Mini App and probe API. Unknown values are null, never zero.
 servers:
   - url: /api/v1
 tags:
@@ -71,6 +71,7 @@ paths:
       parameters:
         - { in: path, name: device, required: true, schema: { type: string, format: uuid } }
         - { in: header, name: Origin, required: true, schema: { type: string } }
+        - { in: header, name: Idempotency-Key, required: false, schema: { type: string, minLength: 8, maxLength: 96 } }
       responses:
         "202":
           description: Disable download and request peer removal
@@ -87,7 +88,12 @@ paths:
       responses:
         "201":
           description: Prepare the encrypted profile for this device
-        "202": { description: Inspect the operation state before retrying }
+          content:
+            application/json: { schema: { $ref: "#/components/schemas/BrowserOperation" } }
+        "202":
+          description: Inspect the operation state before retrying
+          content:
+            application/json: { schema: { $ref: "#/components/schemas/BrowserOperation" } }
         default: { $ref: "#/components/responses/Problem" }
   /browser/operations/{operation}:
     get:
@@ -99,6 +105,8 @@ paths:
       responses:
         "200":
           description: Read an owned operation
+          content:
+            application/json: { schema: { $ref: "#/components/schemas/BrowserOperation" } }
         default: { $ref: "#/components/responses/Problem" }
   /browser/devices/{device}/file:
     get:
@@ -1068,6 +1076,15 @@ components:
         application/problem+json:
           schema: { $ref: "#/components/schemas/Problem" }
   schemas:
+    BrowserOperation:
+      type: object
+      required: [operation_id, state, profile_id, device_id, server_id]
+      properties:
+        operation_id: { type: string, format: uuid }
+        state: { type: string, enum: [reserved, applying, applied, delivered, completed, failed, needs_review] }
+        profile_id: { type: string, format: uuid }
+        device_id: { type: string, format: uuid }
+        server_id: { type: string }
     PublicId:
       type: string
       pattern: "^[a-z][a-z0-9-]{1,63}$"

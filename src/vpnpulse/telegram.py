@@ -46,9 +46,11 @@ class TelegramMembership:
         request = urllib.request.Request(f"https://api.telegram.org/bot{self.token}/getChatMember?{query}")
         with self.opener(request, timeout=self.timeout) as response:
             payload = json.loads(response.read() or b"{}")
-        if not payload.get("ok"):
+        if not isinstance(payload, dict) or not payload.get("ok"):
             raise ValueError("membership unavailable")
         result = payload.get("result") or {}
+        if not isinstance(result, dict):
+            raise ValueError("invalid membership response")
         status = result.get("status")
         if status in MEMBER_STATUSES or (status == "restricted" and result.get("is_member") is True):
             return "active"

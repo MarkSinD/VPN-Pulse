@@ -274,6 +274,8 @@ def _live_peers(config: dict[str, Any], source_id: str | None = None) -> list[di
     lines = [line for line in result.stdout.splitlines() if line.strip()]
     if not lines:
         raise ProvisionerError("live inspect returned no interface row")
+    if len(lines[0].split("\t")) < 4:
+        raise ProvisionerError("invalid interface row")
     peers: list[dict[str, Any]] = []
     for line in lines[1:]:
         fields = line.split("\t")
@@ -304,6 +306,11 @@ def _apply(request: dict[str, Any], config: dict[str, Any], config_path: Path,
     with _locked(lock_path):
         journal = json.loads(journal_path.read_text(encoding="utf-8")) if journal_path.exists() else {}
         idem = request["idempotency_key"]
+        tombstone = "removed:" + peer_id(public_key)
+        if operation == "issue" and idem.startswith("browser:") and tombstone in journal:
+            raise ProvisionerError("device peer was already removed")
+        if operation == "revoke" and idem.startswith("remove-"):
+            journal[tombstone] = True
         if operation == "issue" and idem in journal:
             return {**journal[idem], "replayed": True}
         original = _read_target(config, str(config_path))
@@ -354,10 +361,7 @@ def _apply(request: dict[str, Any], config: dict[str, Any], config_path: Path,
             if table_path and table_original is not None:
                 _write_target(config, str(table_path), table_original)
             try:
-                inverse = "revoke" if operation == "issue" else "issue"
-                old_peer = next((p for p in peers if p.public_key == public_key), None)
-                rollback_psk = psk if operation == "issue" else (old_peer.preshared_key if old_peer else None)
-                _run_live(config, inverse, public_key, old_peer.allowed_ips[0] if old_peer and old_peer.allowed_ips else allowed_ip, rollback_psk)
+                _run_live(config, "revoke", public_key, allowed_ip, psk)
             except Exception:
                 pass
             raise
