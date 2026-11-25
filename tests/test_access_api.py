@@ -146,7 +146,8 @@ def test_access_catalog_recommends_available_server_with_lowest_priority(tmp_pat
         "servers": [
             {"id": "slow", "type": "awg-host", "public_name": {"ru": "Резерв"},
              "purpose": {"ru": "Для резерва"}, "country_code": "FI", "enabled": True,
-             "recommended_priority": 1, "access": {"issuance_enabled": True}},
+             "recommended_priority": 1, "ru_connectivity": "unavailable",
+             "ru_connectivity_checked_at": NOW.isoformat(), "access": {"issuance_enabled": True}},
             {"id": "preferred", "type": "awg-host", "public_name": {"ru": "Основной"},
              "purpose": {"ru": "На каждый день"}, "country_code": "LV", "enabled": True,
              "recommended_priority": 20, "access": {"issuance_enabled": True}},
@@ -167,7 +168,52 @@ def test_access_catalog_recommends_available_server_with_lowest_priority(tmp_pat
     items = api.get("/api/v1/access/servers", headers={"Accept-Language": "ru"}).json()["items"]
     assert next(item for item in items if item["id"] == "best")["recommended"] is True
     assert next(item for item in items if item["id"] == "slow")["recommended"] is False
+    assert next(item for item in items if item["id"] == "slow")["availability"] == "disabled"
+    assert next(item for item in items if item["id"] == "slow")["ru_connectivity"] == "unavailable"
+    blocked = api.post("/api/v1/access/servers/slow/profiles",
+                       json={"public_key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="},
+                       headers={"Idempotency-Key": "blocked-route"})
+    assert blocked.status_code == 403 and blocked.json()["code"] == "SERVER_ISSUANCE_DISABLED"
+    config["servers"][0]["ru_connectivity_checked_at"] = "2026-10-01T00:00:00+00:00"
+    stale = api.get("/api/v1/access/servers").json()["items"]
+    assert next(item for item in stale if item["id"] == "slow")["ru_connectivity"] == "stale"
+    assert next(item for item in stale if item["id"] == "slow")["availability"] == "disabled"
     assert next(item for item in items if item["id"] == "best")["purpose"] == "Для видео"
+
+
+def test_admin_only_issuance_is_hidden_from_members_and_available_to_admin(tmp_path):
+    class PoolService:
+        def pool_status(self, server_id):
+            return {"exhausted": False, "low": False}
+
+    config = {
+        "access": {"member_registry_enabled": True, "grants_enabled": True, "issuance_enabled": True},
+        "servers": [{"id": "pilot", "type": "awg-docker", "name": "Pilot", "enabled": True,
+                     "access": {"issuance_enabled": True, "issuance_admin_only": True}}],
+        "monitoring": {"freshness_seconds": 180}, "retention": {},
+    }
+    db = connect(tmp_path / "admin-only.sqlite3")
+    apply_migrations(db, ROOT / "migrations")
+    store = SqliteStore(db, analytics_schema=ANALYTICS_SCHEMA, config=config, pepper=BOT_TOKEN,
+                        identity_key="identity-key", now=lambda: NOW)
+    app = create_app(bot_token=BOT_TOKEN, membership=Membership(),
+                     read_model=SqliteReadModel(db, config, now=lambda: NOW), store=store,
+                     config=config, analytics_schema=ANALYTICS_SCHEMA, now=lambda: NOW,
+                     profile_service=PoolService())
+
+    member = TestClient(app, base_url="https://testserver")
+    login(member, 1)
+    assert member.get("/api/v1/access/servers").json()["items"][0]["availability"] == "disabled"
+    blocked = member.post(
+        "/api/v1/access/servers/pilot/profiles",
+        json={"public_key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="},
+        headers={"Idempotency-Key": "member-must-not-issue"},
+    )
+    assert blocked.status_code == 403 and blocked.json()["code"] == "SERVER_ISSUANCE_DISABLED"
+
+    admin = TestClient(app, base_url="https://testserver")
+    login(admin, 2)
+    assert admin.get("/api/v1/access/servers").json()["items"][0]["availability"] == "available"
 
 
 def test_profile_issue_is_one_time_and_never_cacheable(tmp_path):

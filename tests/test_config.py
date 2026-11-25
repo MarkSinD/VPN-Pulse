@@ -77,10 +77,19 @@ def test_access_flags_and_server_breakers_validate(tmp_path):
         "address_quarantine_hours": 24,
         "pool_low_percent": 10,
     }
-    config["servers"][0]["access"] = {"issuance_enabled": False, "maintenance": False}
+    config["servers"][0]["access"] = {
+        "issuance_enabled": True,
+        "issuance_admin_only": True,
+        "maintenance": False,
+    }
+    config["servers"][0]["ru_connectivity"] = "unavailable"
+    config["servers"][0]["ru_connectivity_checked_at"] = "2026-11-03T12:00:00+00:00"
     path = tmp_path / "config.yaml"
     path.write_text(json.dumps(config), encoding="utf-8")
-    assert load_config(path, SCHEMA)["access"]["issuance_enabled"] is False
+    loaded = load_config(path, SCHEMA)
+    assert loaded["access"]["issuance_enabled"] is False
+    assert loaded["servers"][0]["access"]["issuance_admin_only"] is True
+    assert loaded["servers"][0]["ru_connectivity"] == "unavailable"
 
 
 def test_access_flags_reject_unknown_or_unsafe_values(tmp_path):

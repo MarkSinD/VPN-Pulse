@@ -433,7 +433,8 @@ class SqliteStore:
         grants = []
         for server in self.config.get("servers", []):
             server_access = server.get("access") or {}
-            if server.get("enabled", True) is False or server_access.get("issuance_enabled") is not True or server_access.get("maintenance") is True:
+            if (server.get("enabled", True) is False or server.get("ru_connectivity") == "unavailable"
+                    or server_access.get("issuance_enabled") is not True or server_access.get("maintenance") is True):
                 continue
             grants.append(self.grant_access(member_id, server["id"], actor="telegram_group_membership",
                                             reason="telegram_group_membership", now=now))

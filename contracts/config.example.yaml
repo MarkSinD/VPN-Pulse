@@ -50,9 +50,11 @@ servers:
     country_code: NL
     enabled: true
     recommended_priority: 10
+    # ru_connectivity: unavailable  # operator-confirmed connection failure from Russia
     collector_ref: collector-primary
     access:
       issuance_enabled: false
+      issuance_admin_only: false
       maintenance: false
 
   - id: backup-vpn
@@ -66,6 +68,7 @@ servers:
     collector_ref: collector-backup
     access:
       issuance_enabled: false
+      issuance_admin_only: false
       maintenance: false
 
 monitoring:

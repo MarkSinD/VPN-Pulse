@@ -247,6 +247,16 @@
             "minimum": 0,
             "default": 0
           },
+          "ru_connectivity": {
+            "type": "string",
+            "enum": ["unknown", "unavailable"],
+            "description": "Operator-reported client connectivity from Russia; independent of server health"
+          },
+          "ru_connectivity_checked_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "UTC time of the last owner-confirmed connectivity check from Russia"
+          },
           "collector_ref": {
             "type": "string",
             "minLength": 1,
@@ -263,6 +273,11 @@
               "issuance_enabled": {
                 "type": "boolean",
                 "default": false
+              },
+              "issuance_admin_only": {
+                "type": "boolean",
+                "default": false,
+                "description": "Expose profile issuance only to authenticated administrators during a pilot"
               },
               "maintenance": {
                 "type": "boolean",

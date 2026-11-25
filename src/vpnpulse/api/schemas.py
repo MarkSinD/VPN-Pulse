@@ -249,6 +249,8 @@ class AccessServer(Strict):
     purpose: str | None = Field(default=None, max_length=160)
     recommended: bool
     availability: Literal["available", "low", "exhausted", "maintenance", "disabled"]
+    ru_connectivity: Literal["unknown", "unavailable", "stale"] = "unknown"
+    ru_connectivity_checked_at: datetime | None = None
     profile_mode: Literal["one_time", "preprovisioned"] = "one_time"
 
 

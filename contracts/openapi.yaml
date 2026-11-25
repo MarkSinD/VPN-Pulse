@@ -1233,6 +1233,8 @@ components:
         purpose: { type: [string, "null"], maxLength: 160 }
         recommended: { type: boolean }
         availability: { type: string, enum: [available, low, exhausted, maintenance, disabled] }
+        ru_connectivity: { type: string, enum: [unknown, unavailable, stale], default: unknown }
+        ru_connectivity_checked_at: { type: [string, "null"], format: date-time }
     AccessServers:
       type: object
       additionalProperties: false

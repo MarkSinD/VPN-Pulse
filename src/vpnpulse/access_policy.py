@@ -42,6 +42,8 @@ def issuance_decision(config: dict[str, Any], server_id: str) -> AccessDecision:
         return AccessDecision(False, "server_not_found")
     if server.get("enabled", True) is False:
         return AccessDecision(False, "server_disabled")
+    if server.get("ru_connectivity") == "unavailable":
+        return AccessDecision(False, "server_issuance_disabled")
     server_access = server.get("access") or {}
     if server_access.get("maintenance") is True:
         return AccessDecision(False, "server_maintenance")

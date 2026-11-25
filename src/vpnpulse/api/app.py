@@ -7,7 +7,7 @@ moment and several workers can share one database file.
 from __future__ import annotations
 
 from collections.abc import Callable
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Literal
 from uuid import uuid4
@@ -391,7 +391,7 @@ def create_app(
 
     @app.get("/api/v1/access/servers", response_model=schemas.AccessServers)
     def access_servers(request: Request, vpnpulse_session: str | None = Cookie(default=None)):
-        require_session(vpnpulse_session)
+        session = require_session(vpnpulse_session)
         lang = lang_of(request)
         eligible = []
         priorities: dict[str, tuple[int, int]] = {}
@@ -399,9 +399,13 @@ def create_app(
             access_cfg = server.get("access") or {}
             if server.get("enabled", True) is False:
                 availability = "disabled"
+            elif server.get("ru_connectivity") == "unavailable":
+                availability = "disabled"
             elif access_cfg.get("maintenance") is True:
                 availability = "maintenance"
-            elif access_cfg.get("issuance_enabled") is not True or profile_service is None:
+            elif (access_cfg.get("issuance_enabled") is not True
+                  or access_cfg.get("issuance_admin_only") is True and session.identity.role != "admin"
+                  or profile_service is None):
                 availability = "disabled"
             else:
                 pool = profile_service.pool_status(server["id"])
@@ -412,9 +416,19 @@ def create_app(
             raw_purpose = server.get("purpose")
             purpose = ((raw_purpose.get(lang) or raw_purpose.get("ru") or next(iter(raw_purpose.values()), None))
                        if isinstance(raw_purpose, dict) else raw_purpose)
+            ru_state = server.get("ru_connectivity", "unknown")
+            ru_checked_at = server.get("ru_connectivity_checked_at")
+            if ru_state == "unavailable":
+                try:
+                    checked = datetime.fromisoformat(str(ru_checked_at).replace("Z", "+00:00"))
+                    if checked.tzinfo is None or now() - checked > timedelta(days=7) or checked > now():
+                        ru_state = "stale"
+                except (TypeError, ValueError):
+                    ru_state = "stale"
             item = {"id": server["id"], "name": name, "country_code": server.get("country_code") or "ZZ",
                     "purpose": str(purpose) if purpose else None,
                     "recommended": False, "availability": availability,
+                    "ru_connectivity": ru_state, "ru_connectivity_checked_at": ru_checked_at,
                     "profile_mode": access_cfg.get("profile_mode", "one_time")}
             eligible.append(item)
             # Lower values are more preferable (the same rule is used by the status recommender).
@@ -470,6 +484,12 @@ def create_app(
             raise HTTPException(status_code=409, detail={"code": "MEMBER_REGISTRY_REQUIRED"})
         if profile_service is None:
             raise HTTPException(status_code=503, detail={"code": "ISSUANCE_UNAVAILABLE"})
+        server = next((item for item in (config or {}).get("servers", []) if item.get("id") == server_id), None)
+        if (server is not None and (server.get("access") or {}).get("issuance_admin_only") is True
+                and session.identity.role != "admin"):
+            raise HTTPException(status_code=403, detail={"code": "SERVER_ISSUANCE_DISABLED"})
+        if server is not None and server.get("ru_connectivity") == "unavailable":
+            raise HTTPException(status_code=403, detail={"code": "SERVER_ISSUANCE_DISABLED"})
         if profile_service.is_preprovisioned_reality(server_id):
             raise HTTPException(status_code=409, detail={"code": "PROFILE_ALREADY_PREPARED_OR_PENDING"})
         if not idempotency_key or len(idempotency_key) > 128:

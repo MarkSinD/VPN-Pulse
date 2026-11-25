@@ -355,6 +355,8 @@ class SqliteReadModel:
         candidates = []
         for card in cards:
             cfg = self._server_config(card["id"]) or {}
+            if cfg.get("ru_connectivity") == "unavailable":
+                continue
             payload = self._collector_payload(card["id"])
             conns = payload.get("connections") or {}
             known = [v for v in conns.values() if v is not None]
