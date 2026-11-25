@@ -12,6 +12,8 @@ release is cut.
 
 ## [Unreleased]
 
+- Added a browser account with single-use invitation login, encrypted per-device AWG attachments, and independent removal recovery. See [Browser issuance](docs/browser-issuing.md).
+
 ### Fixed
 
 - A probe report with `route_verified: false` no longer moves the state. `docs/probes/pc.md` always said

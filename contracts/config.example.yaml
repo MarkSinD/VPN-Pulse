@@ -23,6 +23,8 @@ telegram:
 # address pool have passed their live acceptance test.
 access:
   member_registry_enabled: false
+  browser_device_limit: 3
+  # browser_server_id: primary-vpn  # opt in after configuring the private deployment
   grants_enabled: false
   issuance_enabled: false
   preprovisioned_profiles_enabled: false

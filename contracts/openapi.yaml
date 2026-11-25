@@ -13,6 +13,106 @@ tags:
   - name: Analytics
   - name: Health
 paths:
+  /browser/session:
+    post:
+      operationId: exchangeInvitation
+      summary: Redeem a single-use invitation
+      security: []
+      parameters:
+        - { in: header, name: Origin, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, required: [token], properties: { token: { type: string } } }
+      responses:
+        "204":
+          description: Redeem a single-use invitation
+        default: { $ref: "#/components/responses/Problem" }
+    delete:
+      operationId: closeBrowserSession
+      summary: Revoke this browser session
+      security: [{ browserSession: [] }]
+      parameters:
+        - { in: header, name: Origin, required: true, schema: { type: string } }
+      responses:
+        "204":
+          description: Revoke this browser session
+        default: { $ref: "#/components/responses/Problem" }
+  /browser/devices:
+    get:
+      operationId: listBrowserDevices
+      summary: List own devices and profile states
+      security: [{ browserSession: [] }]
+      responses:
+        "200":
+          description: List own devices and profile states
+        default: { $ref: "#/components/responses/Problem" }
+    post:
+      operationId: createBrowserDevice
+      summary: Register a named device within the quota
+      security: [{ browserSession: [] }]
+      parameters:
+        - { in: header, name: Origin, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, required: [name], properties: { name: { type: string } } }
+      responses:
+        "201":
+          description: Register a named device within the quota
+        default: { $ref: "#/components/responses/Problem" }
+  /browser/devices/{device}:
+    delete:
+      operationId: revokeBrowserDevice
+      summary: Disable download and request peer removal
+      security: [{ browserSession: [] }]
+      parameters:
+        - { in: path, name: device, required: true, schema: { type: string, format: uuid } }
+        - { in: header, name: Origin, required: true, schema: { type: string } }
+      responses:
+        "202":
+          description: Disable download and request peer removal
+        default: { $ref: "#/components/responses/Problem" }
+  /browser/devices/{device}/profile:
+    post:
+      operationId: issueBrowserProfile
+      summary: Prepare the encrypted profile for this device
+      security: [{ browserSession: [] }]
+      parameters:
+        - { in: path, name: device, required: true, schema: { type: string, format: uuid } }
+        - { in: header, name: Origin, required: true, schema: { type: string } }
+        - { in: header, name: Idempotency-Key, required: true, schema: { type: string, minLength: 8, maxLength: 96 } }
+      responses:
+        "201":
+          description: Prepare the encrypted profile for this device
+        "202": { description: Inspect the operation state before retrying }
+        default: { $ref: "#/components/responses/Problem" }
+  /browser/operations/{operation}:
+    get:
+      operationId: readBrowserOperation
+      summary: Read an owned operation
+      security: [{ browserSession: [] }]
+      parameters:
+        - { in: path, name: operation, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200":
+          description: Read an owned operation
+        default: { $ref: "#/components/responses/Problem" }
+  /browser/devices/{device}/file:
+    get:
+      operationId: downloadBrowserProfile
+      summary: Download the authenticated attachment
+      security: [{ browserSession: [] }]
+      parameters:
+        - { in: path, name: device, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200":
+          description: Download the authenticated attachment
+          content:
+            application/octet-stream: { schema: { type: string, format: binary } }
+        default: { $ref: "#/components/responses/Problem" }
   /sessions:
     post:
       tags: [Session]
@@ -937,6 +1037,7 @@ paths:
         "503": { $ref: "#/components/responses/Problem" }
 components:
   securitySchemes:
+    browserSession: { type: apiKey, in: cookie, name: account_session }
     webSession:
       type: apiKey
       in: cookie

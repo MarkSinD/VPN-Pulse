@@ -129,6 +129,8 @@
           "type": "boolean",
           "default": false
         },
+        "browser_server_id": { "type": "string", "pattern": "^[A-Za-z0-9_-]{1,64}$" },
+        "browser_device_limit": { "type": "integer", "minimum": 1, "default": 3 },
         "grants_enabled": {
           "type": "boolean",
           "default": false
