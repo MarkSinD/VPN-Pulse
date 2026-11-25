@@ -141,6 +141,7 @@ def test_live_issue_replay_and_revoke_are_atomic(tmp_path):
     replay = execute(request, cfg)
     assert replay["replayed"] is True and "preshared_key" not in replay
     assert issued["preshared_key"] not in (tmp_path / "journal.json").read_text(encoding="utf-8")
+    cfg["inspect_command"] = [sys.executable, "-c", "print('private\\tpublic\\t1\\toff')"]
     revoked = execute({"operation": "revoke", "public_key": KEY2, "idempotency_key": "live-revoke", "dry_run": False}, cfg)
     assert revoked["changed"] is True and KEY2 not in (tmp_path / "awg0.conf").read_text(encoding="utf-8")
     assert all(row["clientId"] != KEY2 for row in json.loads((tmp_path / "clientsTable").read_text(encoding="utf-8")))

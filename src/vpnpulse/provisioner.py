@@ -12,6 +12,7 @@ import contextlib
 import hashlib
 import ipaddress
 import json
+import os
 import re
 import secrets
 import shutil
@@ -122,6 +123,7 @@ def _atomic_write(path: Path, content: str) -> None:
         with open(fd, "w", encoding="utf-8", newline="\n") as target:
             target.write(content)
             target.flush()
+            os.fsync(target.fileno())
         Path(name).chmod(mode)
         Path(name).replace(path)
     finally:
@@ -302,12 +304,20 @@ def _apply(request: dict[str, Any], config: dict[str, Any], config_path: Path,
     with _locked(lock_path):
         journal = json.loads(journal_path.read_text(encoding="utf-8")) if journal_path.exists() else {}
         idem = request["idempotency_key"]
-        if idem in journal:
+        if operation == "issue" and idem in journal:
             return {**journal[idem], "replayed": True}
         original = _read_target(config, str(config_path))
         peers = parse_awg_config(original)
         exists = any(peer.public_key == public_key for peer in peers)
-        if (operation == "issue" and exists) or (operation == "revoke" and not exists):
+        live_present = None
+        if operation == "revoke":
+            def present_on_interface():
+                live = _live_peers(config)
+                if live is None:
+                    raise ProvisionerError("live inspection required")
+                return any(peer["peer_id"] == peer_id(public_key) for peer in live)
+            live_present = present_on_interface()
+        if (operation == "issue" and exists) or (operation == "revoke" and not exists and not live_present):
             response = {"ok": True, "operation": operation, "fingerprint": fingerprint(public_key),
                         "changed": False}
             journal[idem] = response
@@ -328,12 +338,18 @@ def _apply(request: dict[str, Any], config: dict[str, Any], config_path: Path,
             if table_path and table is not None:
                 changed_table = _update_clients_table(table, operation, public_key, allowed_ip)
                 _write_target(config, str(table_path), json.dumps(changed_table, ensure_ascii=False, indent=2) + "\n")
-            _run_live(config, operation, public_key, allowed_ip, psk)
+            if operation == "issue" or live_present:
+                _run_live(config, operation, public_key, allowed_ip, psk)
+            if operation == "revoke" and present_on_interface():
+                raise ProvisionerError("live removal not confirmed")
             readback = parse_awg_config(_read_target(config, str(config_path)))
             present = any(peer.public_key == public_key for peer in readback)
             if present != (operation == "issue"):
                 raise ProvisionerError("persistent read-back failed")
         except Exception:
+            # Removal is monotonic. A retry removes any remaining copy of the peer.
+            if operation == "revoke":
+                raise
             _write_target(config, str(config_path), original)
             if table_path and table_original is not None:
                 _write_target(config, str(table_path), table_original)
@@ -583,6 +599,10 @@ def execute(request: dict[str, Any], config: dict[str, Any]) -> dict[str, Any]:
                 "live_fingerprints": live,
                 "live_peers": live_peers_result,
                 "persistent_live_match": live == persistent if live is not None else None}
+    if operation == "issue" and config.get("managed_subnet"):
+        subnet = ipaddress.ip_network(config["managed_subnet"])
+        if ipaddress.ip_interface(request["allowed_ip"]).ip not in subnet:
+            raise ProvisionerError("address outside managed subnet")
     fp = fingerprint(request["public_key"])
     if request.get("dry_run") is True or config.get("writes_enabled") is not True:
         return {"ok": True, "dry_run": True, "operation": operation, "fingerprint": fp,

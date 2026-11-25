@@ -347,10 +347,11 @@ class ProfileService:
                     "connected_updated": 0,
                     "inventory": {"kind": "xray-reality", "client_count": len(actual)},
                     "ok": not missing}
-        if observed.get("live_checked") is False:
+        if observed.get("live_checked") is not True or not isinstance(observed.get("live_fingerprints"), list):
             raise ProfileServiceError("live_inspection_unavailable")
         inventory = self.store.sync_peer_inventory(server_id, observed)
-        actual = set(observed.get("live_fingerprints") or observed.get("fingerprints") or [])
+        actual = set(observed["live_fingerprints"])
+        disk = set(observed["fingerprints"])
         managed_profiles = self.store.managed_profiles(server_id)
         managed = {fingerprint: profile["state"] for fingerprint, profile in managed_profiles.items()}
         expected = set(managed)
@@ -366,9 +367,11 @@ class ProfileService:
                 connected += 1
         # Unknown peers are legacy/unmanaged and are report-only by policy; never remove them here.
         return {"server_id": server_id, "managed": len(expected), "observed": len(actual),
-                "missing_managed": sorted(expected - actual), "unmanaged": sorted(actual - expected),
+                "missing_managed": sorted(expected - (actual & disk)), "unmanaged": sorted((actual | disk) - expected),
+                "missing_live": sorted(expected - actual), "missing_disk": sorted(expected - disk),
+                "disk_live_drift": sorted(actual ^ disk),
                 "connected_updated": connected, "inventory": inventory,
-                "ok": not (expected - actual)}
+                "ok": expected <= (actual & disk) and actual == disk}
 
     def reconcile_all(self) -> dict:
         checked = failed = connected_updated = 0
@@ -379,6 +382,7 @@ class ProfileService:
             try:
                 result = self.reconcile(server_id=server["id"])
                 checked += 1
+                failed += int(not result["ok"])
                 connected_updated += result["connected_updated"]
             except Exception:
                 failed += 1

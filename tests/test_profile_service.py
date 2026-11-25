@@ -22,7 +22,7 @@ class FakeProvisioner:
         self.calls += 1
         if self.failure: raise self.failure
         return {"ok": True}
-    def inspect(self, **kwargs): return {"ok": True, "live_checked": True, "live_fingerprints": [], "live_peers": []}
+    def inspect(self, **kwargs): return {"ok": True, "live_checked": True, "fingerprints": [], "live_fingerprints": [], "live_peers": []}
 
 
 def setup(tmp_path, provisioner):
@@ -87,7 +87,7 @@ def test_reconciliation_records_first_handshake_only_after_profile_creation(tmp_
     issued = service.issue(member_id=member, server_id="s1", public_key=KEY, idempotency_key="issue")
     fingerprint = next(iter(service.store.managed_profiles("s1")))
     provisioner.inspect = lambda **_: {"ok": True, "live_checked": True,
-        "live_fingerprints": [fingerprint], "live_peers": [{"fingerprint": fingerprint,
+        "fingerprints": [fingerprint], "live_fingerprints": [fingerprint], "live_peers": [{"fingerprint": fingerprint,
         "latest_handshake": int((NOW + timedelta(minutes=1)).timestamp())}]}
     report = service.reconcile(server_id="s1")
     profile = service.store.member_profiles(member)[0]
