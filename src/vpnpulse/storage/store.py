@@ -1,4 +1,4 @@
-"""SqliteStore — everything the API writes, in the database (no in-memory state in the app).
+"""SqliteStore â€” everything the API writes, in the database (no in-memory state in the app).
 
 - web sessions: `web_sessions` keyed by the SHA-256 of the cookie token; the Telegram user id is
   stored only as a peppered hash
@@ -91,7 +91,7 @@ def _unique_conflict(error: sqlite3.IntegrityError, *columns: str) -> bool:
 def sync_servers(connection: sqlite3.Connection, config: dict, now: datetime | None = None) -> None:
     """Mirror config servers/protocols into the tables that reference them (config stays the source of truth).
 
-    Idempotent; a server that left the configuration is disabled, never deleted — its history stays.
+    Idempotent; a server that left the configuration is disabled, never deleted â€” its history stays.
     """
     now = now or datetime.now(UTC)
     configured = {s["id"] for s in config.get("servers", [])}
@@ -911,16 +911,16 @@ class SqliteStore:
     # ---------- profile reservations (no secret material) ----------
     def reserve_profile(
         self, member_id: str, server_id: str, public_key: str, addresses: list[str],
-        *, idempotency_key: str, now: datetime | None = None,
+        *, idempotency_key: str, device_id: str | None = None, now: datetime | None = None,
     ) -> dict:
         """Reserve one profile and address atomically; safe to retry with the same key."""
         now = now or self.now()
         existing_op = self.db.execute(
-            "SELECT p.id, p.address, p.state, o.id, o.state, p.member_id, o.operation FROM profile_operations o JOIN vpn_profiles p ON p.id=o.profile_id WHERE o.idempotency_key=?",
+            "SELECT p.id, p.address, p.state, o.id, o.state, p.member_id, o.operation, p.server_id, p.device_id, p.profile_kind FROM profile_operations o JOIN vpn_profiles p ON p.id=o.profile_id WHERE o.idempotency_key=?",
             (idempotency_key,),
         ).fetchone()
         if existing_op:
-            if existing_op[5] != member_id or existing_op[6] != "issue":
+            if existing_op[5] != member_id or tuple(existing_op[6:]) != ("issue", server_id, device_id, "awg"):
                 raise ValueError("idempotency key conflict")
             return {"profile_id": existing_op[0], "address": existing_op[1], "profile_state": existing_op[2],
                     "operation_id": existing_op[3], "operation_state": existing_op[4], "replayed": True}
@@ -931,8 +931,8 @@ class SqliteStore:
         if not grant:
             raise ValueError("active grant required")
         current = self.db.execute(
-            "SELECT id, address, state FROM vpn_profiles WHERE member_id=? AND server_id=? AND state IN ('reserved','applied','delivered','connected','revoking','needs_review')",
-            (member_id, server_id),
+            "SELECT id, address, state FROM vpn_profiles WHERE member_id=? AND server_id=? AND device_id IS ? AND profile_kind='awg' AND state IN ('reserved','applied','delivered','connected','revoking','needs_review')",
+            (member_id, server_id, device_id),
         ).fetchone()
         if current:
             return {"profile_id": current[0], "address": current[1], "profile_state": current[2],
@@ -952,8 +952,8 @@ class SqliteStore:
             try:
                 with self.db:
                     self.db.execute(
-                        "INSERT INTO vpn_profiles(id,member_id,server_id,grant_id,public_key,public_key_fingerprint,address,state,created_at,updated_at) VALUES (?,?,?,?,?,?,?,'reserved',?,?)",
-                        (profile_id, member_id, server_id, grant[0], public_key, fp, address, _iso(now), _iso(now)),
+                        "INSERT INTO vpn_profiles(id,member_id,server_id,grant_id,public_key,public_key_fingerprint,address,state,created_at,updated_at,device_id) VALUES (?,?,?,?,?,?,?,'reserved',?,?,?)",
+                        (profile_id, member_id, server_id, grant[0], public_key, fp, address, _iso(now), _iso(now), device_id),
                     )
                     lease = self.db.execute(
                         """INSERT INTO address_leases(server_id,address,profile_id,state,leased_at)
@@ -975,8 +975,8 @@ class SqliteStore:
                         "operation_id": operation_id, "operation_state": "reserved", "replayed": False}
             except sqlite3.IntegrityError as error:
                 current = self.db.execute(
-                    "SELECT id,address,state FROM vpn_profiles WHERE member_id=? AND server_id=? AND state IN ('reserved','applied','delivered','connected','revoking','needs_review')",
-                    (member_id, server_id),
+                    "SELECT id,address,state FROM vpn_profiles WHERE member_id=? AND server_id=? AND device_id IS ? AND profile_kind='awg' AND state IN ('reserved','applied','delivered','connected','revoking','needs_review')",
+                    (member_id, server_id, device_id),
                 ).fetchone()
                 if current:
                     return {"profile_id": current[0], "address": current[1], "profile_state": current[2],
@@ -1000,12 +1000,12 @@ class SqliteStore:
         """
         now = now or self.now()
         existing_op = self.db.execute(
-            """SELECT p.id,p.state,o.id,o.state,p.member_id,o.operation
+            """SELECT p.id,p.state,o.id,o.state,p.member_id,o.operation,p.server_id,p.profile_kind
                  FROM profile_operations o JOIN vpn_profiles p ON p.id=o.profile_id
                 WHERE o.idempotency_key=?""", (idempotency_key,),
         ).fetchone()
         if existing_op:
-            if existing_op[4] != member_id or existing_op[5] != "issue":
+            if existing_op[4] != member_id or tuple(existing_op[5:]) != ("issue", server_id, "reality"):
                 raise ValueError("idempotency key conflict")
             return {"profile_id": existing_op[0], "profile_state": existing_op[1],
                     "operation_id": existing_op[2], "operation_state": existing_op[3],
@@ -1017,7 +1017,7 @@ class SqliteStore:
         if not grant:
             raise ValueError("active grant required")
         current = self.db.execute(
-            """SELECT id,state FROM vpn_profiles WHERE member_id=? AND server_id=?
+            """SELECT id,state FROM vpn_profiles WHERE member_id=? AND server_id=? AND profile_kind='reality'
                AND state IN ('reserved','applied','delivered','connected','revoking','needs_review')""",
             (member_id, server_id),
         ).fetchone()
@@ -1044,7 +1044,7 @@ class SqliteStore:
                 )
         except sqlite3.IntegrityError as error:
             current = self.db.execute(
-                """SELECT id,state FROM vpn_profiles WHERE member_id=? AND server_id=?
+                """SELECT id,state FROM vpn_profiles WHERE member_id=? AND server_id=? AND profile_kind='reality'
                    AND state IN ('reserved','applied','delivered','connected','revoking','needs_review')""",
                 (member_id, server_id),
             ).fetchone()
@@ -1629,7 +1629,7 @@ class SqliteStore:
         rows = self.db.execute(
             """SELECT p.id,p.member_id,p.server_id,p.delivery_state,p.delivery_updated_at,p.created_at
                  FROM vpn_profiles p
-                WHERE p.state='applied' AND p.profile_kind='awg' AND p.connection_state='never'
+                WHERE p.state='applied' AND p.device_id IS NULL AND p.profile_kind='awg' AND p.connection_state='never'
                   AND (
                     p.delivery_state='none'
                     OR (
@@ -1803,7 +1803,7 @@ class SqliteStore:
         targets = [{"id": s["id"], "checks": PROBE_CHECKS.get(kind, [])} for s in self.config.get("servers", []) if s.get("enabled", True) and s["id"] != via_server_id]
         return {"schema_version": 1, "interval_seconds": int(monitoring.get("pc_target_interval_seconds", 60)), "targets": targets}
 
-    # ---------- reports → observations ----------
+    # ---------- reports â†’ observations ----------
     def accept_report(self, probe: dict, payload: dict, now: datetime | None = None) -> tuple[bool, int]:
         """Store one report idempotently. Returns (duplicate, observations written)."""
         now = now or self.now()
