@@ -22,7 +22,7 @@ import tempfile
 import uuid
 from datetime import datetime, timezone
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 PUBLIC_KEY = re.compile(r"^[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]=$")
@@ -172,17 +172,41 @@ def _write_target(config: dict, value: str, content: str) -> None:
                        timeout=10, check=False)
 
 
+BACKUPS_KEPT = 20
+
+
+def _own_backups(path: str, names: list[str]) -> list[str]:
+    """Backups this helper wrote for ``path``, oldest first; any other file is left alone."""
+    pattern = re.compile(re.escape(PurePosixPath(path).name) + r"\.bak-\d{8}T\d{6}Z")
+    return sorted(name for name in names if pattern.fullmatch(name))
+
+
 def _backup_target(config: dict, value: str, stamp: str) -> None:
+    """Copy the target before a change and keep only the newest BACKUPS_KEPT copies.
+
+    The copies contain keys, so they must not pile up without limit.
+    """
     path = _target_path(config, value)
     backup = f"{path}.bak-{stamp}"
+    directory = str(PurePosixPath(path).parent)
     container = config.get("container")
     if container:
         result = subprocess.run(["docker", "exec", str(container), "cp", "-p", path, backup],
                                 capture_output=True, text=True, timeout=15, check=False)
         if result.returncode != 0:
             raise ProvisionerError("container backup failed")
+        listing = subprocess.run(["docker", "exec", str(container), "ls", "-1", directory],
+                                 capture_output=True, text=True, timeout=15, check=False)
+        old = _own_backups(path, listing.stdout.splitlines())[:-BACKUPS_KEPT] if listing.returncode == 0 else []
+        if old:
+            subprocess.run(["docker", "exec", str(container), "rm", "-f", "--",
+                            *(f"{directory}/{name}" for name in old)],
+                           capture_output=True, text=True, timeout=15, check=False)
     else:
         shutil.copy2(path, backup)
+        folder = Path(path).parent
+        for name in _own_backups(path, [item.name for item in folder.iterdir()])[:-BACKUPS_KEPT]:
+            (folder / name).unlink(missing_ok=True)
 
 
 def _without_peer(text: str, public_key: str) -> tuple[str, bool]:

@@ -325,7 +325,13 @@ class ProfileService:
         )
         return status
 
-    def remove_device_peer(self, server_id: str, public_key: str, request_id: str, profile_id: str):
+    def remove_device_peer(self, server_id: str, public_key: str, request_id: str, profile_id: str) -> bool:
+        """Remove a device peer and confirm it is gone from both the file and the interface.
+
+        Returns True only when the helper explicitly reported that it changed nothing
+        (``changed: false``): together with the confirmed absence this proves the peer never
+        reached the server. Any other answer, including a missing field, returns False.
+        """
         result = self.provisioner.revoke(server_id=server_id, public_key=public_key,
                                          idempotency_key=request_id)
         if result.get("ok") is not True or result.get("dry_run"):
@@ -345,6 +351,7 @@ class ProfileService:
             with self.store.db:
                 self.store.db.execute("UPDATE profile_artifacts SET state='deleted' WHERE profile_id=? "
                                       "AND state<>'deleted'", (profile_id,))
+        return result.get("changed") is False
 
     def revoke(self, *, member_id: str, profile_id: str, idempotency_key: str) -> dict:
         try:

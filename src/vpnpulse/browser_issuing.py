@@ -242,12 +242,14 @@ class BrowserIssuer:
     def _remove(self, op, profile, server, public, action):
         self.store.set_profile_operation(op, "needs_review", error_code="REMOVAL_PENDING")
         try:
-            self.service.remove_device_peer(server, public, "remove-" + op, profile)
+            untouched = self.service.remove_device_peer(server, public, "remove-" + op, profile)
         except Exception:
             return False
         hours = self.service.config.get("access", {}).get("address_quarantine_hours", 24)
         if action == "issue":
-            self.store.fail_profile_issue(op, error_code="ISSUE_FAILED", quarantine_hours=hours)
+            # A failed attempt the helper never applied (changed: false, absent from file and
+            # interface) returns its address at once; every other outcome keeps the quarantine.
+            self.store.fail_profile_issue(op, error_code="ISSUE_FAILED", quarantine_hours=0 if untouched else hours)
         else:
             self.store.release_profile(profile, quarantine_hours=hours)
             self.store.set_profile_operation(op, "completed")

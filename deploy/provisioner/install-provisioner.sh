@@ -1,13 +1,15 @@
 #!/bin/sh
 set -eu
 
-usage() { echo "usage: $0 --public-key 'ssh-ed25519 …' --kind awg-host|awg-docker|xray-reality --config PATH [--clients-table PATH] [--interface NAME] [--container NAME] [--inbound-tag TAG] [--api-address HOST:PORT] [--enable-writes] [--dry-run]" >&2; exit 2; }
+usage() { echo "usage: $0 --public-key 'ssh-ed25519 …' --kind awg-host|awg-docker|xray-reality --config PATH [--clients-table PATH] [--interface NAME] [--container NAME] [--awg-bin /usr/bin/awg] [--managed-subnet CIDR] [--inbound-tag TAG] [--api-address HOST:PORT] [--enable-writes] [--dry-run]" >&2; exit 2; }
 kind= config= clients= iface=awg0 container= public_key= writes=false dry=false inbound_tag=vless-reality api_address=127.0.0.1:10085
+awg_bin= subnet=
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --kind) kind=${2-}; shift 2;; --config) config=${2-}; shift 2;;
     --clients-table) clients=${2-}; shift 2;; --interface) iface=${2-}; shift 2;;
     --container) container=${2-}; shift 2;; --public-key) public_key=${2-}; shift 2;;
+    --awg-bin) awg_bin=${2-}; shift 2;; --managed-subnet) subnet=${2-}; shift 2;;
     --inbound-tag) inbound_tag=${2-}; shift 2;; --api-address) api_address=${2-}; shift 2;;
     --enable-writes) writes=true; shift;; --dry-run) dry=true; shift;; *) usage;;
   esac
@@ -19,22 +21,55 @@ printf '%s' "$inbound_tag" | grep -Eq '^[A-Za-z0-9_.-]+$' || usage
 printf '%s' "$api_address" | grep -Eq '^127[.]0[.]0[.]1:[0-9]{2,5}$' || usage
 printf '%s' "$public_key" | grep -Eq '^ssh-(ed25519|rsa) [A-Za-z0-9+/=]+( .*)?$' || usage
 [ "$kind" != awg-docker ] || [ -n "$container" ] || usage
+# --awg-bin is the host binary; awg-docker runs awg inside the container.
+[ -z "$awg_bin" ] || { [ "$kind" = awg-host ] && printf '%s' "$awg_bin" | grep -Eq '^/[A-Za-z0-9_./-]+$'; } || usage
+[ -z "$subnet" ] || printf '%s' "$subnet" | grep -Eq '^[0-9]{1,3}([.][0-9]{1,3}){3}/[0-9]{1,2}$' || usage
 root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 module="$root/src/vpnpulse/provisioner.py"
 [ -f "$module" ] || { echo "run from the VPN Pulse source tree" >&2; exit 2; }
-live="/usr/bin/awg,set,$iface"
-inspect="/usr/bin/awg,show,$iface,dump"
+target=${VPN_PULSE_PROVISIONER_CONFIG:-/etc/vpn-pulse-provisioner/config.json}
+python=${PYTHON:-python3}
+# Settings not given now keep their values from the previous installation.
+resolved=$(TARGET=$target KIND=$kind AWG_BIN=$awg_bin SUBNET=$subnet "$python" - <<'PY'
+import ipaddress, json, os, sys
+previous = {}
+if os.path.exists(os.environ["TARGET"]):
+    try:
+        with open(os.environ["TARGET"], encoding="utf-8") as source:
+            previous = json.load(source)
+    except (OSError, ValueError):
+        sys.exit("previous configuration is unreadable; pass --awg-bin and --managed-subnet explicitly")
+awg = os.environ["AWG_BIN"]
+old = (previous.get("live_command") or [""])[0] if previous.get("kind") == "awg-host" else ""
+awg = awg or (old if old.startswith("/") else "") or "/usr/bin/awg"
+subnet = os.environ["SUBNET"] or previous.get("managed_subnet") or ""
+if subnet:
+    try:
+        subnet = str(ipaddress.IPv4Network(subnet))
+    except ValueError:
+        sys.exit("--managed-subnet must be an IPv4 network such as 10.8.1.0/24")
+print(awg)
+print(subnet)
+PY
+)
+awg_bin=$(printf '%s\n' "$resolved" | sed -n 1p)
+subnet=$(printf '%s\n' "$resolved" | sed -n 2p)
+if [ "$kind" = awg-host ] && [ ! -f "$awg_bin" ]; then
+  echo "awg binary not found: $awg_bin (pass --awg-bin)" >&2; exit 2
+fi
+live="$awg_bin,set,$iface"
+inspect="$awg_bin,show,$iface,dump"
 if [ "$kind" = awg-docker ]; then
   live="/usr/bin/docker,exec,$container,awg,set,$iface"
   inspect="/usr/bin/docker,exec,$container,awg,show,$iface,dump"
 fi
 if [ "$dry" = true ]; then
-  echo "would install dedicated forced-command user; kind=$kind; writes=$writes"
+  echo "would install dedicated forced-command user; kind=$kind; writes=$writes; awg_bin=$awg_bin; managed_subnet=${subnet:-none}"
   exit 0
 fi
 [ "$(id -u)" -eq 0 ] || { echo "run as root" >&2; exit 2; }
 id vpnpulse-provisioner >/dev/null 2>&1 || useradd --create-home --shell /bin/sh vpnpulse-provisioner
-install -d -m 0755 /usr/local/lib/vpn-pulse-provisioner /etc/vpn-pulse-provisioner
+install -d -m 0755 /usr/local/lib/vpn-pulse-provisioner "$(dirname -- "$target")"
 install -m 0644 "$module" /usr/local/lib/vpn-pulse-provisioner/provisioner.py
 cat >/usr/local/bin/vpn-pulse-provisioner-root <<'PY'
 #!/usr/bin/env python3
@@ -62,7 +97,7 @@ install -d -o vpnpulse-provisioner -g vpnpulse-provisioner -m 0700 "$home/.ssh"
 printf 'restrict,command="/usr/local/bin/vpn-pulse-provisioner-ssh" %s\n' "$public_key" >"$home/.ssh/authorized_keys"
 chown vpnpulse-provisioner:vpnpulse-provisioner "$home/.ssh/authorized_keys"
 chmod 0600 "$home/.ssh/authorized_keys"
-KIND=$kind CONFIG=$config CLIENTS=$clients IFACE=$iface CONTAINER=$container WRITES=$writes LIVE=$live INSPECT=$inspect INBOUND_TAG=$inbound_tag API_ADDRESS=$api_address python3 - <<'PY'
+TARGET=$target KIND=$kind CONFIG=$config CLIENTS=$clients IFACE=$iface CONTAINER=$container WRITES=$writes LIVE=$live INSPECT=$inspect SUBNET=$subnet INBOUND_TAG=$inbound_tag API_ADDRESS=$api_address "$python" - <<'PY'
 import json,os
 live=os.environ["LIVE"].split(",")
 kind=os.environ["KIND"]
@@ -76,9 +111,12 @@ if kind=="xray-reality":
                   "api_remove_command":[xray,"api","rmu",server]})
 else:
     value.update({"live_command":live,"inspect_command":os.environ["INSPECT"].split(",")})
+    if os.environ.get("SUBNET"): value["managed_subnet"]=os.environ["SUBNET"]
 if os.environ.get("CLIENTS"): value["clients_table"]=os.environ["CLIENTS"]
 if os.environ.get("CONTAINER"): value["container"]=os.environ["CONTAINER"]
-open("/etc/vpn-pulse-provisioner/config.json","w",encoding="utf-8").write(json.dumps(value,indent=2)+"\n")
+fd=os.open(os.environ["TARGET"]+".tmp",os.O_WRONLY|os.O_CREAT|os.O_TRUNC,0o600)
+with os.fdopen(fd,"w",encoding="utf-8") as target: target.write(json.dumps(value,indent=2)+"\n")
+os.replace(os.environ["TARGET"]+".tmp",os.environ["TARGET"])
 PY
-chmod 0600 /etc/vpn-pulse-provisioner/config.json
-echo "installed; writes_enabled=$writes"
+chmod 0600 "$target"
+echo "installed; writes_enabled=$writes; awg_bin=$awg_bin; managed_subnet=${subnet:-none}"

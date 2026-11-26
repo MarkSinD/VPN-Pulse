@@ -27,5 +27,12 @@ For a Docker server use host-visible mounted paths, set `container`, and use a f
 0600 PSK file into that container and deletes both copies after apply. The container name and every
 command element are root-owned configuration; request JSON can never select a path or command.
 
+`install-provisioner.sh` writes this file. For `awg-host` pass `--awg-bin` with the absolute path of
+the host `awg` binary (default `/usr/bin/awg`; the file must exist) and `--managed-subnet` with the
+IPv4 network the helper may issue from. A repeated installation without these options keeps the
+previous values; `--dry-run` prints the values it would write. Before every change the helper copies
+the persistent file to `<file>.bak-<UTC stamp>` and keeps only its 20 newest copies; other files in
+that directory are never touched.
+
 Inspect responses contain only counts and public-key fingerprints. Issue returns the newly generated
 PSK once to the application for client delivery; it is not written to logs or the application DB.
