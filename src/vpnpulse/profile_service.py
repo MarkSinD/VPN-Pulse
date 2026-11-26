@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 import hashlib
 import json
 import re
 import subprocess
+import threading
 from typing import Protocol
 from urllib.parse import quote, unquote, urlencode, urlsplit
 import uuid
@@ -42,6 +44,20 @@ class ProfileService:
         self.artifact_store = artifact_store
         self.owner_bundle_store = owner_bundle_store or (
             OwnerBundleStore(artifact_store.root / "owner-bundles") if artifact_store else None)
+        self._device_locks: dict[str, threading.RLock] = {}
+        self._device_locks_guard = threading.Lock()
+
+    def device_lock(self, device_id: str | None):
+        """Lock that serializes remote changes of one device in this process.
+
+        Only work on the same device waits; reads, downloads and other devices never wait for an
+        SSH call. One API process serves 20-30 people, so the map stays small. The lock object is
+        returned as is (not a generator context) so frozen ProfileServiceError passes through.
+        """
+        if not device_id:
+            return nullcontext()
+        with self._device_locks_guard:
+            return self._device_locks.setdefault(device_id, threading.RLock())
 
     def is_preprovisioned_reality(self, server_id: str) -> bool:
         server = (self.deployment.get("servers") or {}).get(server_id) or {}
@@ -335,25 +351,34 @@ class ProfileService:
                                       or operation["operation_state"] == "completed"):
             return {key: value for key, value in operation.items() if key != "public_key"}
         operation_id = operation["operation_id"]
-        self.store.set_profile_operation(operation_id, "applying")
-        try:
-            device = self.store.db.execute("SELECT device_id FROM vpn_profiles WHERE id=?", (profile_id,)).fetchone()
-            if device and device[0]:
-                self.remove_device_peer(operation["server_id"], operation["public_key"], "remove-" + operation_id, profile_id)
-            else:
-                result = self.provisioner.revoke(server_id=operation["server_id"], public_key=operation["public_key"],
-                                                 idempotency_key=idempotency_key)
-                if result.get("ok") is not True or result.get("dry_run"):
-                    raise RuntimeError("removal was not confirmed")
-        except TimeoutError as error:
-            self.store.set_profile_operation(operation_id, "needs_review", error_code="PROVISIONER_TIMEOUT")
-            raise ProfileServiceError("provisioner_result_unknown") from error
-        except Exception as error:
-            self.store.set_profile_operation(operation_id, "needs_review", error_code="PROVISIONER_FAILED")
-            raise ProfileServiceError("provisioner_failed") from error
-        hours = int((self.config.get("access") or {}).get("address_quarantine_hours", 24))
-        self.store.release_profile(profile_id, quarantine_hours=hours)
-        self.store.set_profile_operation(operation_id, "completed")
+        row = self.store.db.execute("SELECT device_id FROM vpn_profiles WHERE id=?", (profile_id,)).fetchone()
+        device_id = row[0] if row else None
+        with self.device_lock(device_id):
+            state = self.store.db.execute("SELECT state FROM vpn_profiles WHERE id=?", (profile_id,)).fetchone()
+            if state and state[0] in {"revoked", "failed"}:
+                # Another worker finished this device while we waited for its lock.
+                self.store.set_profile_operation(operation_id, "completed")
+                return {"operation_id": operation_id, "operation_state": "completed",
+                        "server_id": operation["server_id"], "profile_state": state[0],
+                        "replayed": operation["replayed"]}
+            self.store.set_profile_operation(operation_id, "applying")
+            try:
+                if device_id:
+                    self.remove_device_peer(operation["server_id"], operation["public_key"], "remove-" + operation_id, profile_id)
+                else:
+                    result = self.provisioner.revoke(server_id=operation["server_id"], public_key=operation["public_key"],
+                                                     idempotency_key=idempotency_key)
+                    if result.get("ok") is not True or result.get("dry_run"):
+                        raise RuntimeError("removal was not confirmed")
+            except TimeoutError as error:
+                self.store.set_profile_operation(operation_id, "needs_review", error_code="PROVISIONER_TIMEOUT")
+                raise ProfileServiceError("provisioner_result_unknown") from error
+            except Exception as error:
+                self.store.set_profile_operation(operation_id, "needs_review", error_code="PROVISIONER_FAILED")
+                raise ProfileServiceError("provisioner_failed") from error
+            hours = int((self.config.get("access") or {}).get("address_quarantine_hours", 24))
+            self.store.release_profile(profile_id, quarantine_hours=hours)
+            self.store.set_profile_operation(operation_id, "completed")
         return {"operation_id": operation_id, "operation_state": "completed", "server_id": operation["server_id"],
                 "profile_state": "revoked", "replayed": operation["replayed"]}
 

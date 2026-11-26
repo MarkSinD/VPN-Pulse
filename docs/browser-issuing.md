@@ -89,7 +89,10 @@ interface. Confirmed failure quarantines the address and permits another attempt
 uncertain the operation is `needs_review`, the file stays unavailable and the address stays reserved.
 
 The API worker revisits unfinished operations on startup and every minute. It also checks lifecycle
-jobs and reconciles registry, file and interface. The allocator reuses addresses after quarantine expiry.
+jobs and reconciles registry, file and interface. Every remote change locks only its own device:
+sign-in, the device list, downloads and operation status never wait for the VPN host, and removing a
+device in the account handles only that device. Lifecycle removal has no attempt limit; the pause grows
+to 60 minutes and a job interrupted by a restart is picked up again. The allocator reuses addresses after quarantine expiry.
 For a stuck removal check the configured helper, interface dump and persistent file; restore connectivity
 and allow the worker to retry. Do not release the lease manually. A revoked device immediately loses
 download access, including while its peer removal is pending.

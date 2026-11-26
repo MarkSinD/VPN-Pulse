@@ -4,7 +4,6 @@ from __future__ import annotations
 import base64
 import ipaddress
 import re
-import threading
 import uuid
 from urllib.parse import urlsplit
 
@@ -95,8 +94,8 @@ class BrowserIssuer:
     def __init__(self, service):
         self.service = service
         self.store = service.store
-        # One API process. Maintenance cannot compensate an in-flight call in this process.
-        self.lock = threading.RLock()
+        # One API process. Remote changes take the lock of their device only (service.device_lock),
+        # so maintenance never compensates an in-flight call and no other request waits for SSH.
 
     def operation(self, member, operation):
         row = self.store.db.execute(
@@ -108,7 +107,7 @@ class BrowserIssuer:
         return dict(zip(("operation_id", "state", "profile_id", "device_id", "server_id"), row))
 
     def issue(self, member, device, server_id, idem):
-        with self.lock:
+        with self.service.device_lock(device):
             cfg = self.service.config
             decision = issuance_decision(cfg, server_id)
             server_cfg = next((s for s in cfg.get("servers", []) if s["id"] == server_id), {})
@@ -166,17 +165,30 @@ class BrowserIssuer:
         return True
 
     def recover(self):
-        with self.lock:
+        """Finish unfinished operations and removals, one device at a time."""
+        devices = self.store.db.execute(
+            """SELECT p.device_id FROM profile_operations o JOIN vpn_profiles p ON p.id=o.profile_id
+               WHERE p.device_id IS NOT NULL AND o.state IN ('reserved','applying','needs_review')
+               UNION SELECT p.device_id FROM vpn_profiles p JOIN devices d ON d.id=p.device_id
+               WHERE d.revoked_at IS NOT NULL AND p.state IN ('applied','connected','delivered','revoking')"""
+        ).fetchall()
+        for (device,) in devices:
+            self.settle(device)
+
+    def settle(self, device):
+        """Bring one device's peer in line with the database; only this device waits."""
+        with self.service.device_lock(device):
+            # Re-read under the lock: an issue that held it may have finished meanwhile.
             rows = self.store.db.execute(
                 """SELECT o.id,p.id,p.server_id,p.public_key,o.operation FROM profile_operations o
-                   JOIN vpn_profiles p ON p.id=o.profile_id WHERE p.device_id IS NOT NULL
-                   AND o.state IN ('reserved','applying','needs_review')""").fetchall()
+                   JOIN vpn_profiles p ON p.id=o.profile_id WHERE p.device_id=?
+                   AND o.state IN ('reserved','applying','needs_review')""", (device,)).fetchall()
             for row in rows:
                 self._remove(*row)
             rows = self.store.db.execute(
                 """SELECT p.member_id,p.id,p.server_id,p.public_key FROM vpn_profiles p
-                   JOIN devices d ON d.id=p.device_id WHERE d.revoked_at IS NOT NULL
-                   AND p.state IN ('applied','connected','delivered','revoking')""").fetchall()
+                   JOIN devices d ON d.id=p.device_id WHERE d.id=? AND d.revoked_at IS NOT NULL
+                   AND p.state IN ('applied','connected','delivered','revoking')""", (device,)).fetchall()
             for member, profile, server, public in rows:
                 reservation = self.store.reserve_profile_revoke(member, profile, idempotency_key="device-" + profile)
                 if reservation["operation_id"]:

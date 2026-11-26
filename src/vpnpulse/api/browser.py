@@ -52,9 +52,9 @@ def browser_routes(store, membership, service, limits):
     limiter, limiter_lock = RateLimiter(store.now), Lock()
 
     def maintenance():
+        # Each remote change locks only its own device; requests never wait for this pass.
         issuer.recover()
-        with issuer.lock:
-            service.process_lifecycle_jobs()
+        service.process_lifecycle_jobs()
         service.reconcile_all()
         # Expired quarantines become reusable in the reservation transaction.
 
@@ -177,7 +177,8 @@ def browser_routes(store, membership, service, limits):
         if not access.mark_revoked(member, device):
             error(404, "not_found")
         if issuer:
-            issuer.recover()
+            # Only this device; other unfinished work belongs to the background worker.
+            issuer.settle(device)
         return {"state": "revoked" if not store.db.execute(
             "SELECT 1 FROM vpn_profiles WHERE device_id=? AND state NOT IN ('failed','revoked')",
             (device,)).fetchone() else "needs_review"}
@@ -214,14 +215,17 @@ def browser_routes(store, membership, service, limits):
         member = authenticated(request, online=True)
         if not issuer or not service.artifact_store:
             error(503, "artifact_unavailable")
-        with issuer.lock:
-            authenticated(request)
-            return device_file(member, device, request)
+        # No lock: a download never waits for an SSH call. Rights and state are checked before
+        # reading and again after, so a revoke that lands meanwhile still closes the file.
+        return device_file(member, device, request)
 
-    def device_file(member, device, request):
-        row = store.db.execute("""SELECT p.id FROM vpn_profiles p JOIN devices d ON d.id=p.device_id
+    def live_profile(member, device):
+        return store.db.execute("""SELECT p.id FROM vpn_profiles p JOIN devices d ON d.id=p.device_id
             WHERE d.id=? AND d.member_id=? AND d.revoked_at IS NULL AND p.server_id=?
             AND p.state IN ('applied','connected','delivered')""", (device, member, server)).fetchone()
+
+    def device_file(member, device, request):
+        row = live_profile(member, device)
         record = store.current_profile_artifact(row[0], member_id=member) if row else None
         if not record:
             error(404, "file_unavailable")
@@ -240,7 +244,8 @@ def browser_routes(store, membership, service, limits):
                     f'<a href="/account/">{escape(words["devices"])}</a></main></html>', status_code=503)
             error(503, "artifact_unavailable")
         authenticated(request)
-        if not store.current_profile_artifact(row[0], member_id=member):
+        current = store.current_profile_artifact(row[0], member_id=member)
+        if live_profile(member, device) != row or not current or current["id"] != record["id"]:
             error(404, "file_unavailable")
         with store.db:
             store.db.execute("UPDATE vpn_profiles SET delivered_at=COALESCE(delivered_at,?),"
