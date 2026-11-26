@@ -326,11 +326,13 @@ class ProfileService:
             operation = self.store.reserve_profile_revoke(member_id, profile_id, idempotency_key=idempotency_key)
         except ValueError as error:
             raise ProfileServiceError(str(error).replace(" ", "_")) from error
-        # A completed revoke is a safe no-op replay.  A needs_review revoke is
-        # different: the previous remote result was unknown/failed, so the same
-        # idempotent operation must be attempted again before callers may mark
-        # their lifecycle job complete.
-        if operation["replayed"] and operation["operation_state"] != "needs_review":
+        # Only a completed revoke (or an already revoked/failed profile) is a
+        # safe no-op replay.  A reserved, applying or needs_review revoke may
+        # have stopped before the peer was removed (timeout, crash, restart),
+        # so the same idempotent removal runs again before any caller may treat
+        # the profile as revoked.
+        if operation["replayed"] and (operation["operation_id"] is None
+                                      or operation["operation_state"] == "completed"):
             return {key: value for key, value in operation.items() if key != "public_key"}
         operation_id = operation["operation_id"]
         self.store.set_profile_operation(operation_id, "applying")
@@ -412,18 +414,32 @@ class ProfileService:
         return {"checked": checked, "failed": failed, "connected_updated": connected_updated}
 
     def process_lifecycle_jobs(self) -> dict:
+        """Revoke every live AWG profile of members whose access ended.
+
+        Each profile is revoked on its own: an unreachable server or one failing
+        profile must not leave the member's other devices working.  Reality
+        credentials are durable by design and have no revoke path, so they are
+        skipped instead of blocking AWG.  The job stays open, with a pause that
+        grows to 60 minutes, while any AWG profile of the member is still live.
+        """
         processed = failed = 0
         for job in self.store.due_lifecycle_jobs():
-            try:
-                for profile in self.store.member_profiles(job["member_id"]):
-                    if profile["state"] not in {"revoked", "failed"}:
-                        self.revoke(member_id=job["member_id"], profile_id=profile["id"],
-                                    idempotency_key=f"lifecycle:{job['id']}:{profile['id']}")
+            errors = []
+            for profile in self.store.member_profiles(job["member_id"]):
+                if profile["profile_kind"] != "awg" or profile["state"] in {"revoked", "failed"}:
+                    continue
+                try:
+                    self.revoke(member_id=job["member_id"], profile_id=profile["id"],
+                                idempotency_key=f"lifecycle:{job['id']}:{profile['id']}")
+                except Exception as error:
+                    errors.append(error.code.upper() if isinstance(error, ProfileServiceError)
+                                  else type(error).__name__)
+            if errors or self.store.live_awg_profile_count(job["member_id"]):
+                self.store.finish_lifecycle_job(job["id"], error=(errors or ["PROFILES_REMAINING"])[0])
+                failed += 1
+            else:
                 self.store.finish_lifecycle_job(job["id"])
                 processed += 1
-            except Exception as error:
-                self.store.finish_lifecycle_job(job["id"], error=type(error).__name__)
-                failed += 1
         return {"processed": processed, "failed": failed}
 
     def preprovision_missing_active_members(self, *, limit_per_server: int = 20) -> dict:

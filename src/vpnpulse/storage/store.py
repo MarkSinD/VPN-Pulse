@@ -319,15 +319,33 @@ class SqliteStore:
             if state == "active":
                 self.db.execute("UPDATE access_lifecycle_jobs SET state='cancelled',updated_at=? WHERE member_id=? AND state IN ('pending','failed')",
                                 (_iso(now), member_id))
-            elif state in {"left", "banned"} and previous != state:
+            elif state in {"left", "banned"} and (previous != state or external_event_id):
                 grace = 0 if state == "banned" else int((self.config.get("access") or {}).get("leave_grace_hours", 24))
-                due = now + timedelta(hours=grace)
-                self.db.execute(
-                    "INSERT OR IGNORE INTO access_lifecycle_jobs(id,member_id,kind,due_at,state,created_at,updated_at) VALUES (?,?,'revoke_all',?,'pending',?,?)",
-                    (str(uuid.uuid4()), member_id, _iso(due), _iso(now), _iso(now)),
-                )
+                self._open_revoke_job(member_id, due=now + timedelta(hours=grace), now=now)
             self._ensure_support_id(member_id)
         return member_id
+
+    def _open_revoke_job(self, member_id: str, *, due: datetime, now: datetime) -> None:
+        """Keep exactly one open revoke job; a ban moves an already waiting job to now.
+
+        A repeated ban must never be lost: when a job is already open (pending, retrying or
+        running) it is reused, and an interrupted running job is picked up again by
+        ``due_lifecycle_jobs`` after ``LIFECYCLE_STALE_MINUTES``.
+        """
+        row = self.db.execute(
+            "SELECT id FROM access_lifecycle_jobs WHERE member_id=? AND kind='revoke_all' "
+            "AND state IN ('pending','running','failed') ORDER BY created_at DESC LIMIT 1", (member_id,),
+        ).fetchone()
+        if row is None:
+            self.db.execute(
+                "INSERT OR IGNORE INTO access_lifecycle_jobs(id,member_id,kind,due_at,state,created_at,updated_at) VALUES (?,?,'revoke_all',?,'pending',?,?)",
+                (str(uuid.uuid4()), member_id, _iso(due), _iso(now), _iso(now)),
+            )
+        else:
+            self.db.execute(
+                "UPDATE access_lifecycle_jobs SET due_at=?,updated_at=? WHERE id=? AND state IN ('pending','failed') AND due_at>?",
+                (_iso(due), _iso(now), row[0], _iso(due)),
+            )
 
     def record_bot_contact(
         self, identity: Identity, *, state: str = "ready", source: str = "bot_start",
@@ -1671,29 +1689,53 @@ class SqliteStore:
                  "delivery_state": row[3], "delivery_updated_at": row[4], "created_at": row[5]}
                 for row in rows]
 
+    LIFECYCLE_STALE_MINUTES = 10
+
     def due_lifecycle_jobs(self, *, now: datetime | None = None, limit: int = 20) -> list[dict]:
+        """Claim due jobs. There is no attempt limit: revocation is retried until it is confirmed.
+
+        A job still ``running`` after ``LIFECYCLE_STALE_MINUTES`` was interrupted (restart, killed
+        worker) and is claimed again; a revoke replay is idempotent.
+        """
         now = now or self.now()
+        due = """((state IN ('pending','failed') AND due_at<=?) OR (state='running' AND updated_at<=?))"""
+        args = (_iso(now), _iso(now - timedelta(minutes=self.LIFECYCLE_STALE_MINUTES)))
         rows = self.db.execute(
-            "SELECT id,member_id,kind,attempts FROM access_lifecycle_jobs WHERE state IN ('pending','failed') AND due_at<=? AND attempts<5 ORDER BY due_at LIMIT ?",
-            (_iso(now), limit),
+            f"SELECT id,member_id,kind,attempts FROM access_lifecycle_jobs WHERE {due} ORDER BY due_at LIMIT ?",
+            (*args, limit),
         ).fetchall()
         jobs = []
         with self.db:
             for row in rows:
                 changed = self.db.execute(
-                    "UPDATE access_lifecycle_jobs SET state='running',attempts=attempts+1,updated_at=? WHERE id=? AND state IN ('pending','failed')",
-                    (_iso(now), row[0]),
+                    f"UPDATE access_lifecycle_jobs SET state='running',attempts=attempts+1,updated_at=? WHERE id=? AND {due}",
+                    (_iso(now), row[0], *args),
                 ).rowcount
                 if changed:
                     jobs.append({"id": row[0], "member_id": row[1], "kind": row[2], "attempt": row[3] + 1})
         return jobs
+
+    def requeue_running_lifecycle_jobs(self, *, now: datetime | None = None) -> int:
+        """At worker start nothing can still be running: return interrupted jobs to the queue."""
+        now = now or self.now()
+        with self.db:
+            return self.db.execute(
+                "UPDATE access_lifecycle_jobs SET state='pending',due_at=?,updated_at=? WHERE state='running'",
+                (_iso(now), _iso(now)),
+            ).rowcount
+
+    def live_awg_profile_count(self, member_id: str) -> int:
+        return self.db.execute(
+            "SELECT count(*) FROM vpn_profiles WHERE member_id=? AND profile_kind='awg' "
+            "AND state NOT IN ('revoked','failed')", (member_id,),
+        ).fetchone()[0]
 
     def finish_lifecycle_job(self, job_id: str, *, error: str | None = None, now: datetime | None = None) -> None:
         now = now or self.now()
         with self.db:
             if error:
                 row = self.db.execute("SELECT attempts FROM access_lifecycle_jobs WHERE id=?", (job_id,)).fetchone()
-                delay_minutes = min(60, 2 ** max(0, (row[0] if row else 1) - 1))
+                delay_minutes = min(60, 2 ** min(6, max(0, (row[0] if row else 1) - 1)))
                 self.db.execute(
                     "UPDATE access_lifecycle_jobs SET state='failed',last_error=?,due_at=?,updated_at=? WHERE id=?",
                     (error[:120], _iso(now + timedelta(minutes=delay_minutes)), _iso(now), job_id),

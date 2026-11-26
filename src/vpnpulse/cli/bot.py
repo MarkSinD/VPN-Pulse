@@ -100,6 +100,9 @@ def command_bot(args: argparse.Namespace, out: Output) -> int:
             service = ProfileService(store, config, deployment, SshProvisioner(deployment),
                                      artifact_store=artifact_store)
             last_maintenance = 0.0
+            if not config["access"].get("browser_server_id"):
+                # This process owns lifecycle jobs; one left running by a previous run is stale.
+                store.requeue_running_lifecycle_jobs()
             def maintenance() -> None:
                 nonlocal last_maintenance
                 current = time.monotonic()

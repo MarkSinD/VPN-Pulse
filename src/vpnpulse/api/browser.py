@@ -61,6 +61,9 @@ def browser_routes(store, membership, service, limits):
                 except TimeoutError:
                     pass
 
+        if issuer:
+            # A job left running by the previous process will not finish by itself.
+            store.requeue_running_lifecycle_jobs()
         task = asyncio.create_task(loop()) if issuer else None
         try:
             yield
