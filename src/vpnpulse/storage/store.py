@@ -244,6 +244,9 @@ class SqliteStore:
         row = self.db.execute("SELECT id, membership_state FROM members WHERE telegram_user_hash = ?", (lookup,)).fetchone()
         member_id = row[0] if row else str(uuid.uuid4())
         previous = row[1] if row else None
+        if row and source == "session" and self.explicitly_removed(member_id):
+            self._touch_member(member_id, identity, now)
+            return member_id
         ciphertext = self.identity_cipher.encrypt(str(identity.telegram_user_id).encode())
         with self.db:
             self.db.execute(
@@ -278,7 +281,15 @@ class SqliteStore:
         external_event_id: str | None = None,
         now: datetime | None = None,
     ) -> str:
-        """Apply an idempotent Telegram/admin membership event and return the member id."""
+        """Apply an idempotent membership event and return the member id.
+
+        This is the single rule set for bot events, fresh Telegram answers seen by the browser site
+        (``source="chat_member"``), owner imports and Mini App logins: leaving denies access at once
+        and schedules revocation after ``leave_grace_hours``; a ban revokes at once and ends the
+        member's sessions. An owner import always records a return. A Mini App login (``session``)
+        may rest on a cached or outage-time Telegram answer, so it never undoes an explicit leave or
+        ban; only a bot event, a fresh Telegram answer or the owner can.
+        """
         if state not in {"active", "left", "banned", "unknown"}:
             raise ValueError("invalid membership state")
         if source not in {"session", "chat_member", "admin_import"}:
@@ -294,6 +305,13 @@ class SqliteStore:
         row = self.db.execute("SELECT id, membership_state FROM members WHERE telegram_user_hash = ?", (lookup,)).fetchone()
         member_id = row[0] if row else str(uuid.uuid4())
         previous = row[1] if row else None
+        if row and source == "session" and state == "active" and self.explicitly_removed(member_id):
+            self._touch_member(member_id, identity, now)
+            return member_id
+        # Eligibility reads the latest explicit event, so an explicit observation that differs from
+        # it is recorded even when the stored state already matches.
+        explicit_change = (source in self.EXPLICIT_MEMBERSHIP_SOURCES
+                           and self.last_explicit_membership(member_id) != state)
         ciphertext = self.identity_cipher.encrypt(str(identity.telegram_user_id).encode())
         with self.db:
             self.db.execute(
@@ -311,7 +329,7 @@ class SqliteStore:
                 (member_id, ciphertext, lookup, identity.display_name, identity.username,
                  state, _iso(now), _iso(now), _iso(now)),
             )
-            if previous != state or external_event_id:
+            if previous != state or external_event_id or source == "admin_import" or explicit_change:
                 self.db.execute(
                     "INSERT INTO membership_events VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                     (str(uuid.uuid4()), member_id, source, previous, state, external_event_id, _iso(now), _iso(now)),
@@ -319,11 +337,35 @@ class SqliteStore:
             if state == "active":
                 self.db.execute("UPDATE access_lifecycle_jobs SET state='cancelled',updated_at=? WHERE member_id=? AND state IN ('pending','failed')",
                                 (_iso(now), member_id))
-            elif state in {"left", "banned"} and (previous != state or external_event_id):
+            elif state in {"left", "banned"} and (previous != state or external_event_id or explicit_change):
                 grace = 0 if state == "banned" else int((self.config.get("access") or {}).get("leave_grace_hours", 24))
                 self._open_revoke_job(member_id, due=now + timedelta(hours=grace), now=now)
+                if state == "banned":
+                    self.db.execute("UPDATE web_sessions SET revoked_at=? WHERE member_id=? AND revoked_at IS NULL",
+                                    (_iso(now), member_id))
             self._ensure_support_id(member_id)
         return member_id
+
+    EXPLICIT_MEMBERSHIP_SOURCES = ("admin_import", "chat_member")
+
+    def last_explicit_membership(self, member_id: str) -> str | None:
+        row = self.db.execute(
+            """SELECT new_state FROM membership_events WHERE member_id=?
+               AND source IN ('admin_import','chat_member') ORDER BY occurred_at DESC,rowid DESC LIMIT 1""",
+            (member_id,),
+        ).fetchone()
+        return row[0] if row else None
+
+    def explicitly_removed(self, member_id: str) -> bool:
+        return self.last_explicit_membership(member_id) in {"left", "banned"}
+
+    def _touch_member(self, member_id: str, identity: Identity, now: datetime) -> None:
+        with self.db:
+            self.db.execute(
+                "UPDATE members SET display_name=COALESCE(?,display_name),username=COALESCE(?,username),"
+                "last_seen_at=?,updated_at=? WHERE id=?",
+                (identity.display_name, identity.username, _iso(now), _iso(now), member_id),
+            )
 
     def _open_revoke_job(self, member_id: str, *, due: datetime, now: datetime) -> None:
         """Keep exactly one open revoke job; a ban moves an already waiting job to now.

@@ -25,10 +25,7 @@ class BrowserAccess:
         return row[0] if row else None
 
     def explicitly_removed(self, member):
-        last = self.db.execute("""SELECT new_state FROM membership_events WHERE member_id=?
-            AND source IN ('admin_import','chat_member') ORDER BY occurred_at DESC,rowid DESC LIMIT 1""",
-            (member,)).fetchone()
-        return last is not None and last[0] in {"left", "banned"}
+        return self.store.explicitly_removed(member)
 
     def eligible(self, member):
         row = self.db.execute("SELECT membership_state FROM members WHERE id=?", (member,)).fetchone()

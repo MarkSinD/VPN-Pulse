@@ -26,8 +26,13 @@ Select one AWG entry using `access.browser_server_id`. Set `access.browser_devic
 Enable member registry, grants, global issuance and server issuance. Disable maintenance and
 admin-only issuance for this entry. Enable auto-grant for group members or create an active grant.
 The selected AWG entry issues new profiles through the device flow. Other Mini App entries keep their existing issuance mode.
-Keep the bot identity key stable. A positive online check confirms group membership; an unavailable
-check uses the stored state. A recorded leave, ban, suspended or revoked grant blocks delivery.
+Keep the bot identity key stable. Sign-in, issuance and download ask Telegram directly. The answer
+goes through the same rules as a bot event: a leave blocks access at once and removes peers after
+`access.leave_grace_hours`; a ban removes peers and ends sessions at once. A fresh "member" answer
+restores a member who left and cancels the pending removal. An unavailable check keeps the stored state.
+The site never lifts a ban, and a Mini App login never undoes a recorded leave or ban; only a bot event
+or `vpn-pulse access import-member`, which always records the return, can. A suspended or revoked grant
+also blocks delivery.
 
 Use the existing private access deployment file. Configure `artifact_store.enabled/root/key_file`,
 the bounded SSH provisioner and its pinned host key using the existing transport. The server entry needs

@@ -99,8 +99,11 @@ def test_rejoin_seen_only_through_telegram_check(env):
     r1 = c.post(BASE + "/session", json={"token": token}).status_code
     service.store.record_membership(Identity(1, "member"), "active", source="session", now=service.store.now())
     r2 = c.post(BASE + "/session", json={"token": token}).status_code
-    print("after rejoin:", r1, "after Mini App login:", r2)
-    assert r2 == 204
+    print("after rejoin:", r1, "same invitation again after Mini App login:", r2)
+    # Two separate guarantees (fixes stage 3): a fresh Telegram answer lets the returning member
+    # sign in, and an invitation stays single-use. The original `r2 == 204` reused one invitation.
+    assert r1 == 204
+    assert r2 == 403
 
 
 def test_leave_grace_is_ignored_on_browser_check(env):

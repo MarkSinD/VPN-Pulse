@@ -15,6 +15,7 @@ from vpnpulse.cli.common import repo_root
 
 from vpnpulse.api.security import RateLimiter, client_address
 from vpnpulse.artifact_store import ArtifactIdentity, ArtifactStoreError
+from vpnpulse.auth import Identity
 from vpnpulse.browser_access import BrowserAccess
 from vpnpulse.browser_issuing import BrowserIssuer
 from vpnpulse.profile_service import ProfileServiceError
@@ -73,32 +74,19 @@ def browser_routes(store, membership, service, limits):
                 await task
 
     def entitled(member):
+        """Online membership check; any change goes through the same rules as a bot event."""
         if not server or not member:
             return False
-        state = store.db.execute("SELECT membership_state FROM members WHERE id=?", (member,)).fetchone()
-        if not state or state[0] in ("banned", "left"):
-            return False
+        row = store.db.execute("SELECT membership_state FROM members WHERE id=?", (member,)).fetchone()
         check = getattr(membership, "current_state", None)
-        if check:
+        # The site never lifts a ban: only a bot event or the owner can.
+        if row and row[0] != "banned" and check:
             telegram_id = store.telegram_id_for_member(member)
+            # current_state asks Telegram directly; None (unavailable) keeps the stored state.
             fresh = check(telegram_id) if telegram_id else None
-            if fresh:
-                with store.db:
-                    changed = store.db.execute("UPDATE members SET membership_state=?,updated_at=? WHERE id=? AND "
-                                     "membership_state IN ('unknown','active') AND membership_state<>?",
-                                     (fresh, _iso(store.now()), member, fresh)).rowcount
-                    if changed:
-                        stamp = _iso(store.now())
-                        store.db.execute("""INSERT INTO membership_events(id,member_id,source,previous_state,
-                            new_state,occurred_at,created_at) VALUES(lower(hex(randomblob(16))),?,'chat_member',?,?,?,?)""",
-                            (member, state[0], fresh, stamp, stamp))
-                    if fresh in ("left", "banned"):
-                        store.db.execute("UPDATE web_sessions SET revoked_at=? WHERE member_id=? "
-                                         "AND revoked_at IS NULL", (_iso(store.now()), member))
-                        store.db.execute("""INSERT OR IGNORE INTO access_lifecycle_jobs
-                            (id,member_id,kind,due_at,state,created_at,updated_at)
-                            VALUES (lower(hex(randomblob(16))),?,'revoke_all',?,'pending',?,?)""",
-                            (member, *([_iso(store.now())] * 3)))
+            if fresh in ("active", "left", "banned") and (
+                    fresh != row[0] or (fresh == "active" and access.explicitly_removed(member))):
+                store.record_membership(Identity(telegram_id, "member"), fresh, source="chat_member")
         return access.eligible(member)
 
     def authenticated(request, *, online=False):
