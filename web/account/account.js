@@ -28,6 +28,13 @@ function action(label, fn) {
   };
   return b;
 }
+// Before sign-in the server returns only the neutral sign-in texts; the rest needs the session.
+async function loadWords() {
+  words = await (await fetch(base + '/strings/' + lang, {credentials: 'same-origin', cache: 'no-store'})).json();
+  document.documentElement.lang = lang;
+  document.title = document.querySelector('#title').textContent = words.title;
+  document.querySelector('#lang').textContent = lang === 'ru' ? 'EN' : 'RU';
+}
 function failure(e) {
   if (e.status === 401) { login(); say('expired'); }
   else if (e.code === 'INVITATION_UNAVAILABLE') say('invalid');
@@ -43,6 +50,7 @@ function login() {
     history.replaceState(null, '', location.pathname);
     await api('/session', 'POST', {token});
     token = '';
+    await loadWords();
     await refresh();
   }));
 }
@@ -81,7 +89,7 @@ async function refresh() {
       }));
     }
     actions.append(action('revoke', async () => {
-      if (!confirm(words.confirm + ' ' + d.name + '?')) return;
+      if (!confirm(words['confirm'] + ' ' + d.name + '?')) return;
       say('checking');
       const result = await api(path, 'DELETE');
       say(result.state === 'needs_review' ? 'revoking' : 'removed');
@@ -108,14 +116,11 @@ async function refresh() {
   }
   const help = el('details'); help.append(el('summary', words.help));
   for (const os of ['android','iphone','windows']) help.append(el('p', words[os]));
-  view.append(help, action('logout', async () => { await api('/session', 'DELETE'); login(); }));
+  view.append(help, action('logout', async () => { await api('/session', 'DELETE'); await loadWords(); login(); }));
   if (pending) timer = setTimeout(() => refresh().catch(failure), 5000);
 }
 async function start() {
-  words = await (await fetch('/account/strings/' + lang)).json();
-  document.documentElement.lang = lang;
-  document.title = document.querySelector('#title').textContent = words.title;
-  document.querySelector('#lang').textContent = lang === 'ru' ? 'EN' : 'RU';
+  await loadWords();
   message.textContent = '';
   try { await refresh(); } catch (e) { if (e.status === 401) login(); else failure(e); }
 }

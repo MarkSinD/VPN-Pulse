@@ -13,6 +13,19 @@ tags:
   - name: Analytics
   - name: Health
 paths:
+  /browser/strings/{language}:
+    get:
+      operationId: readAccountStrings
+      summary: Account interface texts; without a session only the neutral sign-in texts
+      security: [{}, { browserSession: [] }]
+      parameters:
+        - { in: path, name: language, required: true, schema: { type: string, enum: [ru, en] } }
+      responses:
+        "200":
+          description: Map of text keys to translated strings
+          content:
+            application/json: { schema: { type: object, additionalProperties: { type: string } } }
+        default: { $ref: "#/components/responses/Problem" }
   /browser/session:
     post:
       operationId: exchangeInvitation

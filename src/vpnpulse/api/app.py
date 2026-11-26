@@ -210,7 +210,9 @@ def create_app(
     directory_engine = ((config or {}).get("access") or {}).get("admin_directory_engine", "sql_v2")
     from vpnpulse.api.browser import HEADERS, PREFIX, browser_routes
     browser, lifespan = browser_routes(store, membership, profile_service, limits)
-    app = FastAPI(title="VPN Pulse API", version=API_VERSION, lifespan=lifespan)
+    # No interactive documentation on the public origin; contracts/openapi.yaml is the contract.
+    app = FastAPI(title="VPN Pulse API", version=API_VERSION, lifespan=lifespan,
+                  docs_url=None, redoc_url=None, openapi_url=None)
     app.include_router(browser)
     limiter = RateLimiter(now)
     # sessions: members behind one carrier NAT open the app together during an outage — 60, not 20

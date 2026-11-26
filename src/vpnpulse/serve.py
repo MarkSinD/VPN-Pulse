@@ -13,7 +13,7 @@ import json
 from datetime import UTC, datetime
 from pathlib import Path
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import RedirectResponse
 from vpnpulse.api import create_app
@@ -100,13 +100,7 @@ def build_app(config_path: Path, *, now=None, opener=None) -> FastAPI:
         profile_sender=TelegramProfileSender(token, opener=opener) if token else None,
         access_request_notifier=access_request_notifier,
     )
-    @app.get("/account/strings/{language}", include_in_schema=False)
-    def account_strings(language: str):
-        if language not in {"ru", "en"}:
-            raise HTTPException(404)
-        catalog = json.loads((repo_root() / "i18n" / f"{language}.json").read_text(encoding="utf-8"))
-        return {key[8:]: value for key, value in catalog.items() if key.startswith("account.")}
-
+    # Account texts are served by /api/v1/browser/strings, where the browser session cookie is visible.
     app.mount("/account", StaticFiles(directory=repo_root() / "web" / "account", html=True), name="account")
     static_dir = repo_root() / "docs" / "prototypes"
     if static_dir.exists():

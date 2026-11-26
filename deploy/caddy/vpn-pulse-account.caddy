@@ -1,0 +1,27 @@
+# Personal account on its own neutral domain, next to deploy/caddy/vpn-pulse.caddy.
+# Copy to /etc/caddy/vpn-pulse-account.caddy, replace {{ACCOUNT_DOMAIN}} and add
+# `import /etc/caddy/vpn-pulse-account.caddy` to the Caddyfile. Use a domain that is neither the
+# monitor's nor the VPN entry's. Only the account page and its API are reachable here: the Mini App,
+# the admin and monitoring API and the API documentation stay off this domain.
+# No access log on purpose: invitation links and session cookies must not reach any log.
+
+{{ACCOUNT_DOMAIN}} {
+	encode zstd gzip
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "no-referrer"
+		X-Frame-Options "SAMEORIGIN"
+		-Server
+	}
+	redir / /account/ 302
+	@account path /account /account/* /api/v1/browser/*
+	handle @account {
+		reverse_proxy 127.0.0.1:8765 {
+			header_up X-Forwarded-Proto {scheme}
+		}
+	}
+	handle {
+		respond 404
+	}
+}

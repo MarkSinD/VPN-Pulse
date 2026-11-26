@@ -29,6 +29,17 @@ HEADERS = {"Cache-Control": "no-store", "Referrer-Policy": "no-referrer",
                                       "connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"}
 
 
+# Before sign-in the account is a neutral personal page: only these texts are served without a
+# session. Everything that names the service, the app or the file type needs a browser session.
+PUBLIC_STRINGS = frozenset({"title", "enter", "invite", "needLink", "expired", "invalid", "wait",
+                            "error", "denied"})
+
+
+def catalog(language):
+    words = json.loads((repo_root() / "i18n" / f"{language}.json").read_text(encoding="utf-8"))
+    return {key[8:]: value for key, value in words.items() if key.startswith("account.")}
+
+
 def error(status, code):
     raise HTTPException(status, detail={"code": code.upper()})
 
@@ -99,6 +110,16 @@ def browser_routes(store, membership, service, limits):
         if not access.session_member(token):
             error(401, "session_expired")
         return member
+
+    @router.get("/strings/{language}")
+    def strings(language: str, request: Request):
+        if language not in {"ru", "en"}:
+            error(404, "not_found")
+        words = catalog(language)
+        member = access.session_member(request.cookies.get(COOKIE, ""))
+        if member and access.eligible(member):
+            return words
+        return {key: value for key, value in words.items() if key in PUBLIC_STRINGS}
 
     @router.post("/session")
     def exchange(request: Request, payload: dict):
@@ -211,12 +232,12 @@ def browser_routes(store, membership, service, limits):
         except ArtifactStoreError:
             if "text/html" in request.headers.get("Accept", ""):
                 language = "en" if request.headers.get("Accept-Language", "").lower().startswith("en") else "ru"
-                words = json.loads((repo_root()/"i18n"/f"{language}.json").read_text(encoding="utf-8"))
+                words = catalog(language)
                 return HTMLResponse(f'<!doctype html><html lang="{language}"><meta charset="utf-8">'
                     '<meta name="viewport" content="width=device-width, initial-scale=1">'
                     '<link rel="stylesheet" href="/account/account.css">'
-                    f'<main><h1>{escape(words["account.title"])}</h1><p>{escape(words["account.fileError"])}</p>'
-                    f'<a href="/account/">{escape(words["account.devices"])}</a></main></html>', status_code=503)
+                    f'<main><h1>{escape(words["title"])}</h1><p>{escape(words["fileError"])}</p>'
+                    f'<a href="/account/">{escape(words["devices"])}</a></main></html>', status_code=503)
             error(503, "artifact_unavailable")
         authenticated(request)
         if not store.current_profile_artifact(row[0], member_id=member):

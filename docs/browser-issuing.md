@@ -73,7 +73,11 @@ one IPv4 address, tunnelled IPv6 is dropped on the server, and the server needs 
 On the VPN host the fixed helper needs its persistent configuration, live mutation command and
 `inspect_command` returning the AWG interface dump. `managed_subnet` optionally restricts issue addresses.
 Install the matching helper before enabling issuance. The browser site requires HTTPS, local assets and
-one API process. Keep reverse-proxy and application body/cookie logging disabled. Preserve the SQLite DB,
+one API process. Serve it on its own neutral domain with `deploy/caddy/vpn-pulse-account.caddy`: that
+domain passes only `/account`, `/account/*` and `/api/v1/browser/*`, sends `/` to `/account/` and
+answers 404 to everything else, including the Mini App. Before sign-in the page shows only neutral
+sign-in texts; the remaining texts come from `/api/v1/browser/strings/{language}` with the session.
+The API process serves no interactive documentation; `contracts/openapi.yaml` is the contract. Keep reverse-proxy and application body/cookie logging disabled. Preserve the SQLite DB,
 encrypted artifact directory and separate encryption key in the same recoverable backup generation.
 
 ## Failure and removal
