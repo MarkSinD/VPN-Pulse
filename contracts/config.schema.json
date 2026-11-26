@@ -129,7 +129,11 @@
           "type": "boolean",
           "default": false
         },
-        "browser_server_id": { "type": "string", "pattern": "^[A-Za-z0-9_-]{1,64}$" },
+        "browser_server_id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,64}$",
+          "description": "AWG entry for browser issuance; its private deployment entry needs ula_prefix and allowed_ips with both 0.0.0.0/0 and ::/0 (see docs/browser-issuing.md)"
+        },
         "browser_device_limit": { "type": "integer", "minimum": 1, "default": 3 },
         "grants_enabled": {
           "type": "boolean",

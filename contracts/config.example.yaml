@@ -24,7 +24,8 @@ telegram:
 access:
   member_registry_enabled: false
   browser_device_limit: 3
-  # browser_server_id: primary-vpn  # opt in after configuring the private deployment
+  # browser_server_id: primary-vpn  # opt in after configuring the private deployment;
+  #   that entry needs ula_prefix and allowed_ips [0.0.0.0/0, ::/0] (docs/browser-issuing.md)
   grants_enabled: false
   issuance_enabled: false
   preprovisioned_profiles_enabled: false

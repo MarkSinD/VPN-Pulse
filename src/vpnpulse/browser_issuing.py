@@ -55,7 +55,8 @@ def settings(server):
         routes = allowed.split(",") if isinstance(allowed, str) else allowed
         if not routes:
             raise ValueError
-        routes = ", ".join(str(ipaddress.ip_network(x.strip())) for x in routes)
+        networks = [ipaddress.ip_network(x.strip()) for x in routes]
+        routes = ", ".join(str(network) for network in networks)
         keepalive = int(extra["persistent_keepalive"])
         if not 0 <= keepalive <= 65535:
             raise ValueError
@@ -65,19 +66,25 @@ def settings(server):
         for address in pool:
             if ipaddress.IPv4Interface(address).network.prefixlen != 32:
                 raise ValueError
-        prefix = ipaddress.IPv6Network(server["ula_prefix"]) if "ula_prefix" in server else None
-        if prefix and (prefix.prefixlen > 96 or not prefix.subnet_of(ipaddress.IPv6Network("fc00::/7"))):
-            raise ValueError
     except (ValueError, KeyError, TypeError, AttributeError):
-        raise ProfileServiceError("invalid_endpoint_dns_routes_pool_or_ula") from None
+        raise ProfileServiceError("invalid_endpoint_dns_routes_or_pool") from None
+    # IPv6 always goes into the tunnel, otherwise it bypasses the VPN on dual-stack networks.
+    # The client address only captures IPv6; the server keeps one IPv4 per peer and drops IPv6.
+    if not {ipaddress.ip_network("0.0.0.0/0"), ipaddress.ip_network("::/0")} <= set(networks):
+        raise ProfileServiceError("invalid_config_allowed_ips")
+    try:
+        prefix = ipaddress.IPv6Network(server["ula_prefix"])
+        if prefix.prefixlen > 96 or not prefix.subnet_of(ipaddress.IPv6Network("fc00::/7")):
+            raise ValueError
+    except (ValueError, KeyError, TypeError):
+        raise ProfileServiceError("invalid_config_ula_prefix") from None
     return interface, {"PublicKey": public, "Endpoint": endpoint, "AllowedIPs": routes,
                        "PersistentKeepalive": str(keepalive)}, prefix, scalar(server.get("endpoint_revision"), "endpoint_revision")
 
 
 def render(private, address, psk, interface, peer, prefix):
-    if prefix:
-        ip = int(ipaddress.IPv4Interface(address).ip)
-        address += ", " + str(ipaddress.IPv6Address(int(prefix.network_address) | ip)) + "/128"
+    ip = int(ipaddress.IPv4Interface(address).ip)
+    address += ", " + str(ipaddress.IPv6Address(int(prefix.network_address) | ip)) + "/128"
     sections = (("Interface", {"PrivateKey": private, "Address": address, **interface}),
                 ("Peer", {**peer, "PresharedKey": key32(psk, "preshared_key")}))
     return "\n\n".join("\n".join([f"[{title}]", *(f"{k} = {v}" for k, v in values.items())])

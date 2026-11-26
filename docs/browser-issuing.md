@@ -31,12 +31,39 @@ check uses the stored state. A recorded leave, ban, suspended or revoked grant b
 
 Use the existing private access deployment file. Configure `artifact_store.enabled/root/key_file`,
 the bounded SSH provisioner and its pinned host key using the existing transport. The server entry needs
-`addresses` (individual IPv4 host CIDRs), `endpoint_revision`, `endpoint`, `server_public_key`, `dns`
-(a list), and optionally `ula_prefix` (a ULA prefix with at least 32 host bits). Under `profile` supply
+`addresses` (individual IPv4 host CIDRs), `ula_prefix` (a prefix inside `fc00::/7` with at least 32 host
+bits), `endpoint_revision`, `endpoint`, `server_public_key` and `dns` (a list). Under `profile` supply
 `MTU, Jc, Jmin, Jmax, S1, S2, S3, S4, H1, H2, H3, H4, HeaderProtectionKey, ContentPaddingAddition,
-allowed_ips, persistent_keepalive`. Use the actual interface settings. Only IPv4 is leased and sent to
-the helper. An optional derived IPv6 address in the attachment requires separately verified IPv6 routing
-on the VPN host before enabling it.
+allowed_ips, persistent_keepalive`. Use the actual interface settings.
+
+IPv6 always goes into the tunnel. `ula_prefix` is required and `allowed_ips` must contain both
+`0.0.0.0/0` and `::/0`; otherwise issuance stops with `INVALID_CONFIG_ULA_PREFIX` or
+`INVALID_CONFIG_ALLOWED_IPS` before the VPN host is contacted. The attachment's IPv6 address (the ULA
+prefix combined with the IPv4 address) exists only so the client sends its IPv6 traffic into the tunnel
+instead of past it on dual-stack networks. Only IPv4 is leased and sent to the helper: the server peer has
+one IPv4 address, tunnelled IPv6 is dropped on the server, and the server needs no IPv6 routing.
+
+```json
+{
+  "servers": {
+    "primary-vpn": {
+      "addresses": ["192.0.2.10/32", "192.0.2.11/32"],
+      "ula_prefix": "fd00:0:0:1::/64",
+      "endpoint": "entry.example.invalid:51820",
+      "endpoint_revision": "2026-11-26",
+      "server_public_key": "<base64 server public key>",
+      "dns": ["192.0.2.53"],
+      "profile": {
+        "MTU": 1280, "Jc": 4, "Jmin": 40, "Jmax": 70,
+        "S1": "<S1>", "S2": "<S2>", "S3": "<S3>", "S4": "<S4>",
+        "H1": "<H1>", "H2": "<H2>", "H3": "<H3>", "H4": "<H4>",
+        "HeaderProtectionKey": "<key>", "ContentPaddingAddition": "0-16",
+        "allowed_ips": ["0.0.0.0/0", "::/0"], "persistent_keepalive": 25
+      }
+    }
+  }
+}
+```
 
 On the VPN host the fixed helper needs its persistent configuration, live mutation command and
 `inspect_command` returning the AWG interface dump. `managed_subnet` optionally restricts issue addresses.
