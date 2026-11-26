@@ -66,7 +66,9 @@ async function refresh() {
     card.append(el('h2', d.name), actions);
     const path = '/devices/' + encodeURIComponent(d.id);
     if (['applied','connected','delivered'].includes(d.profile_state) && d.artifact_id) {
-      const link = el('a', words[d.downloaded ? 'again' : 'download']);
+      // New server parameters produced a new file version that this device has not downloaded yet.
+      if (d.update) card.append(el('p', words.updated));
+      const link = el('a', words[d.downloaded && !d.update ? 'again' : 'download']);
       link.href = base + path + '/file'; link.className = 'action';
       link.onclick = () => { setTimeout(() => refresh().catch(failure), 1500); };
       actions.append(link);

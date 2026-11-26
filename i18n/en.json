@@ -1,7 +1,8 @@
 {
-  "account.fileError": "The file is unavailable. Ask the owner to check the stored profile.",
+  "account.fileError": "The file is damaged or unavailable. Disconnect the device and add it again to get a new file.",
   "account.add": "Add device",
   "account.again": "Download again",
+  "account.updated": "Settings changed. Download the file again.",
   "account.android": "Android — find the .conf in Files → Downloads. Tap + in AmneziaVPN and import the file.",
   "account.checking": "Checking…",
   "account.confirm": "Disconnect device",

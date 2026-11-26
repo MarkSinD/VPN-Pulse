@@ -85,15 +85,20 @@ class BrowserAccess:
         return row == (member, device, self.server, action)
 
     def devices(self, member):
+        # `update`: a rebuilt version for new server parameters exists and was not downloaded yet.
         rows = self.db.execute("""SELECT d.id,d.name,d.revoked_at,p.id,p.state,o.id,o.state,a.id,
-            p.delivered_at IS NOT NULL
+            p.delivered_at IS NOT NULL,
+            COALESCE(a.version>1 AND a.downloaded_at IS NULL AND p.delivered_at IS NOT NULL,0)
             FROM devices d LEFT JOIN vpn_profiles p ON p.device_id=d.id AND p.server_id=?
             AND p.rowid=(SELECT MAX(q.rowid) FROM vpn_profiles q WHERE q.device_id=d.id AND q.server_id=p.server_id)
             LEFT JOIN profile_operations o ON o.profile_id=p.id AND o.operation='issue'
             LEFT JOIN profile_artifacts a ON a.profile_id=p.id AND a.state='ready'
             WHERE d.member_id=? ORDER BY d.created_at,d.id""", (self.server, member)).fetchall()
-        return [dict(zip(("id","name","revoked_at","profile_id","profile_state","operation_id",
-                          "operation_state","artifact_id","downloaded"), row)) for row in rows]
+        items = [dict(zip(("id","name","revoked_at","profile_id","profile_state","operation_id",
+                           "operation_state","artifact_id","downloaded","update"), row)) for row in rows]
+        for item in items:
+            item["downloaded"], item["update"] = bool(item["downloaded"]), bool(item["update"])
+        return items
 
     def add_device(self, member, name):
         name = name.strip()

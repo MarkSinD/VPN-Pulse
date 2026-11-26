@@ -4,6 +4,7 @@ from __future__ import annotations
 import base64
 import ipaddress
 import re
+import threading
 import uuid
 from urllib.parse import urlsplit
 
@@ -11,9 +12,13 @@ from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
 from cryptography.hazmat.primitives.serialization import Encoding, NoEncryption, PrivateFormat, PublicFormat
 
 from vpnpulse.access_policy import issuance_decision
-from vpnpulse.artifact_store import ArtifactIdentity
+from vpnpulse.artifact_store import ArtifactIdentity, ArtifactStoreError
 from vpnpulse.browser_access import BrowserAccess
-from vpnpulse.profile_service import ProfileServiceError
+from vpnpulse.profile_service import ProfileServiceError, rebuilt_storage_key
+
+# Rebuilding a file for new server parameters is local and fast; one at a time in this process
+# keeps two concurrent downloads from producing two versions.
+_REBUILD = threading.Lock()
 
 
 FIELDS = ("MTU", "Jc", "Jmin", "Jmax", "S1", "S2", "S3", "S4", "H1", "H2", "H3", "H4",
@@ -149,6 +154,90 @@ class BrowserIssuer:
             except Exception:
                 self._remove(op, profile, server_id, public, "issue")
             return self.operation(member, op)
+
+    def current_file(self, member, profile):
+        """The device's ready file, rebuilt first if the server's endpoint_revision changed.
+
+        A rebuild keeps the private key, PSK and address and takes the new server parameters, so
+        the peer on the VPN server stays as it is and the server is not contacted. The old version
+        stays ready until the new one is committed. Raises ArtifactStoreError for an unreadable or
+        inconsistent old file and ProfileServiceError for an invalid server configuration.
+        """
+        record = self.store.current_profile_artifact(profile, member_id=member)
+        if not record or not self._stale(record):
+            return record
+        with _REBUILD:
+            record = self.store.current_profile_artifact(profile, member_id=member)
+            if not record or not self._stale(record):
+                return record
+            server = self.service.deployment.get("servers", {}).get(record["server_id"], {})
+            interface, peer, prefix, revision = settings(server)
+            store = self.service.artifact_store
+            old = store.read(record["storage_key"], ArtifactIdentity(
+                profile, member, record["server_id"], record["version"], record["endpoint_revision"]),
+                sha256=record["sha256"], size_bytes=record["size_bytes"])
+            private, address, psk = self._client_secrets(old, profile)
+            content = render(private, address, psk, interface, peer, prefix)
+            version = self.store.next_profile_artifact_version(profile)
+            key = rebuilt_storage_key(profile, version)
+            store.delete(key)  # leftovers of an interrupted rebuild of this version
+            blob = store.put(ArtifactIdentity(profile, member, record["server_id"], version, revision),
+                             content, storage_key=key)
+            artifact = None
+            try:
+                artifact = self.store.add_profile_artifact(
+                    profile, version=version, endpoint_revision=revision, filename=record["filename"],
+                    media_type=record["media_type"], **blob)
+                published = self.store.publish_rebuilt_artifact(artifact, record["id"])
+            except BaseException:
+                self._discard(artifact, key)
+                raise
+            if not published:  # revoked meanwhile
+                self._discard(artifact, key)
+            return self.store.current_profile_artifact(profile, member_id=member)
+
+    def refresh_member_files(self, member):
+        """Rebuild stale files before the device list is shown; failures surface on download."""
+        rows = self.store.db.execute(
+            """SELECT p.id,p.server_id,a.endpoint_revision FROM vpn_profiles p
+               JOIN devices d ON d.id=p.device_id JOIN profile_artifacts a ON a.profile_id=p.id
+               WHERE p.member_id=? AND d.revoked_at IS NULL AND a.state='ready'
+               AND p.state IN ('applied','delivered','connected')""", (member,)).fetchall()
+        for profile, server, revision in rows:
+            if revision != self._revision(server):
+                try:
+                    self.current_file(member, profile)
+                except (ArtifactStoreError, ProfileServiceError):
+                    pass
+
+    def _revision(self, server_id):
+        return str((self.service.deployment.get("servers", {}).get(server_id) or {}).get("endpoint_revision") or "")
+
+    def _stale(self, record):
+        return record["endpoint_revision"] != self._revision(record["server_id"])
+
+    def _client_secrets(self, content, profile):
+        """Read back the client key, PSK and IPv4 address and check them against the registry."""
+        try:
+            values = dict(line.split(" = ", 1) for line in content.decode("utf-8").splitlines() if " = " in line)
+            private, psk = values["PrivateKey"].strip(), values["PresharedKey"].strip()
+            address = values["Address"].split(",")[0].strip()
+            key = X25519PrivateKey.from_private_bytes(base64.b64decode(private, validate=True))
+            public = base64.b64encode(key.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)).decode()
+            row = self.store.db.execute("SELECT public_key,address FROM vpn_profiles WHERE id=?", (profile,)).fetchone()
+            if not row or (public, address) != (row[0], row[1]) or len(base64.b64decode(psk, validate=True)) != 32:
+                raise ValueError("file does not match its profile")
+        except (KeyError, ValueError, UnicodeError) as error:
+            raise ArtifactStoreError("artifact does not match its profile") from error
+        return private, address, psk
+
+    def _discard(self, artifact, key):
+        if artifact:
+            self.store.discard_artifact(artifact)
+        try:
+            self.service.artifact_store.delete(key)
+        except ArtifactStoreError:
+            pass
 
     def _remove(self, op, profile, server, public, action):
         self.store.set_profile_operation(op, "needs_review", error_code="REMOVAL_PENDING")

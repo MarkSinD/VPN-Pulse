@@ -28,6 +28,11 @@ class Provisioner(Protocol):
                       idempotency_key: str) -> dict: ...
 
 
+def rebuilt_storage_key(profile_id: str, version: int) -> str:
+    """Deterministic name of a rebuilt device file, so an interrupted write is found again."""
+    return hashlib.sha256(f"{profile_id}:{version}".encode()).hexdigest()[:32] + ".bin"
+
+
 @dataclass(frozen=True)
 class ProfileServiceError(RuntimeError):
     code: str
@@ -332,7 +337,11 @@ class ProfileService:
                 or fp in observed["fingerprints"] or fp in observed["live_fingerprints"]):
             raise ProfileServiceError("removal_unconfirmed")
         if self.artifact_store is not None:
-            self.artifact_store.delete(uuid.UUID(profile_id).hex + ".bin")
+            # Every version goes: the first file, rebuilt versions and a rebuild that never committed.
+            keys = {uuid.UUID(profile_id).hex + ".bin", *self.store.profile_artifact_storage_keys(profile_id),
+                    rebuilt_storage_key(profile_id, self.store.next_profile_artifact_version(profile_id))}
+            for key in sorted(keys):
+                self.artifact_store.delete(key)
             with self.store.db:
                 self.store.db.execute("UPDATE profile_artifacts SET state='deleted' WHERE profile_id=? "
                                       "AND state<>'deleted'", (profile_id,))

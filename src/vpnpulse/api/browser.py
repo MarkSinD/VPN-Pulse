@@ -19,7 +19,6 @@ from vpnpulse.auth import Identity
 from vpnpulse.browser_access import BrowserAccess
 from vpnpulse.browser_issuing import BrowserIssuer
 from vpnpulse.profile_service import ProfileServiceError
-from vpnpulse.storage.store import _iso
 
 PREFIX = "/api/v1/browser"
 COOKIE = "account_session"
@@ -150,7 +149,10 @@ def browser_routes(store, membership, service, limits):
 
     @router.get("/devices")
     def devices(request: Request):
-        return {"devices": access.devices(authenticated(request)), "limit": store.config["access"].get("browser_device_limit", 3)}
+        member = authenticated(request)
+        if issuer and service.artifact_store:
+            issuer.refresh_member_files(member)  # local only: new server parameters, same keys
+        return {"devices": access.devices(member), "limit": store.config["access"].get("browser_device_limit", 3)}
 
     @router.post("/devices", status_code=201)
     def create_device(request: Request, payload: dict):
@@ -226,14 +228,17 @@ def browser_routes(store, membership, service, limits):
 
     def device_file(member, device, request):
         row = live_profile(member, device)
-        record = store.current_profile_artifact(row[0], member_id=member) if row else None
-        if not record:
+        if not row:
             error(404, "file_unavailable")
-        identity = ArtifactIdentity(*(record[k] for k in ("profile_id","member_id","server_id","version","endpoint_revision")))
         try:
+            # A changed endpoint_revision produces a new version first; the old one is never served.
+            record = issuer.current_file(member, row[0])
+            if not record:
+                error(404, "file_unavailable")
+            identity = ArtifactIdentity(*(record[k] for k in ("profile_id","member_id","server_id","version","endpoint_revision")))
             data = service.artifact_store.read(record["storage_key"], identity, sha256=record["sha256"],
                                                size_bytes=record["size_bytes"])
-        except ArtifactStoreError:
+        except (ArtifactStoreError, ProfileServiceError, OSError):
             if "text/html" in request.headers.get("Accept", ""):
                 language = "en" if request.headers.get("Accept-Language", "").lower().startswith("en") else "ru"
                 words = catalog(language)
@@ -247,9 +252,7 @@ def browser_routes(store, membership, service, limits):
         current = store.current_profile_artifact(row[0], member_id=member)
         if live_profile(member, device) != row or not current or current["id"] != record["id"]:
             error(404, "file_unavailable")
-        with store.db:
-            store.db.execute("UPDATE vpn_profiles SET delivered_at=COALESCE(delivered_at,?),"
-                             "delivery_state='succeeded' WHERE id=?", (_iso(store.now()), row[0]))
+        store.record_artifact_download(row[0], record["id"])
         return Response(data, media_type="application/octet-stream", headers={
             "Content-Disposition": f'attachment; filename="{record["filename"]}"'})
 

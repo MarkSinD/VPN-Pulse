@@ -1195,6 +1195,50 @@ class SqliteStore:
                 "telegram_file_id", "created_at", "updated_at")
         return dict(zip(keys, row, strict=True))
 
+    def publish_rebuilt_artifact(self, artifact_id: str, previous_id: str, *,
+                                 now: datetime | None = None) -> bool:
+        """Replace a device profile's ready file with a rebuilt version in one transaction.
+
+        Succeeds only while ``previous_id`` is still the ready version, the profile is live and its
+        device is not revoked: concurrent rebuilds publish one version and a revoke always wins.
+        """
+        now = now or self.now()
+        with self.db:
+            if not self.db.in_transaction:
+                self.db.execute("BEGIN IMMEDIATE")
+            usable = self.db.execute(
+                """SELECT 1 FROM profile_artifacts a JOIN profile_artifacts b ON b.profile_id=a.profile_id
+                     JOIN vpn_profiles p ON p.id=a.profile_id JOIN devices d ON d.id=p.device_id
+                    WHERE a.id=? AND a.state='writing' AND b.id=? AND b.state='ready'
+                      AND p.state IN ('applied','delivered','connected') AND d.revoked_at IS NULL""",
+                (artifact_id, previous_id),
+            ).fetchone()
+            if not usable:
+                return False
+            self.db.execute("UPDATE profile_artifacts SET state='superseded',updated_at=? WHERE id=?",
+                            (_iso(now), previous_id))
+            self.db.execute("UPDATE profile_artifacts SET state='ready',updated_at=? WHERE id=?",
+                            (_iso(now), artifact_id))
+        return True
+
+    def discard_artifact(self, artifact_id: str, *, now: datetime | None = None) -> None:
+        now = now or self.now()
+        with self.db:
+            self.db.execute("UPDATE profile_artifacts SET state='deleted',updated_at=? WHERE id=? AND state='writing'",
+                            (_iso(now), artifact_id))
+
+    def record_artifact_download(self, profile_id: str, artifact_id: str, *, now: datetime | None = None) -> None:
+        now = now or self.now()
+        with self.db:
+            self.db.execute("UPDATE vpn_profiles SET delivered_at=COALESCE(delivered_at,?),"
+                            "delivery_state='succeeded' WHERE id=?", (_iso(now), profile_id))
+            self.db.execute("UPDATE profile_artifacts SET downloaded_at=COALESCE(downloaded_at,?) WHERE id=?",
+                            (_iso(now), artifact_id))
+
+    def profile_artifact_storage_keys(self, profile_id: str) -> list[str]:
+        return [row[0] for row in self.db.execute(
+            "SELECT storage_key FROM profile_artifacts WHERE profile_id=?", (profile_id,)).fetchall()]
+
     def next_profile_artifact_version(self, profile_id: str) -> int:
         row = self.db.execute(
             "SELECT COALESCE(max(version),0)+1 FROM profile_artifacts WHERE profile_id=?",
