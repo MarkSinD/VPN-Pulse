@@ -112,6 +112,9 @@ class BrowserIssuer:
         return dict(zip(("operation_id", "state", "profile_id", "device_id", "server_id"), row))
 
     def issue(self, member, device, server_id, idem):
+        # Only the member's own device gets a lock entry; random ids never reach the lock map.
+        if not self.store.db.execute("SELECT 1 FROM devices WHERE id=? AND member_id=?", (device, member)).fetchone():
+            raise ProfileServiceError("not_found")
         with self.service.device_lock(device):
             cfg = self.service.config
             decision = issuance_decision(cfg, server_id)
@@ -207,11 +210,13 @@ class BrowserIssuer:
             if revision != self._revision(server):
                 try:
                     self.current_file(member, profile)
-                except (ArtifactStoreError, ProfileServiceError):
-                    pass
+                except (ArtifactStoreError, ProfileServiceError, OSError):
+                    pass  # the list still shows; the download reports the problem
 
     def _revision(self, server_id):
-        return str((self.service.deployment.get("servers", {}).get(server_id) or {}).get("endpoint_revision") or "")
+        # Same text as settings() stores, so a revision such as 0 is not stale forever.
+        value = (self.service.deployment.get("servers", {}).get(server_id) or {}).get("endpoint_revision")
+        return "" if value is None else str(value)
 
     def _stale(self, record):
         return record["endpoint_revision"] != self._revision(record["server_id"])

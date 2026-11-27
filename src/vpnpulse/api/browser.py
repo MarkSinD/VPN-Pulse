@@ -33,7 +33,7 @@ HEADERS = {"Cache-Control": "no-store", "Referrer-Policy": "no-referrer",
 PUBLIC_STRINGS = frozenset({"title", "enter", "invite", "needLink", "expired", "invalid", "wait",
                             "error", "denied", "browser", "back", "fileMissing"})
 # Short pages for a browser that follows the file link; all of them stay neutral.
-PAGE_TEXT = {401: "expired", 403: "denied", 404: "fileMissing", 429: "wait", 503: "fileError"}
+PAGE_TEXT = {401: "expired", 403: "denied", 404: "fileMissing", 429: "wait", 503: "fileLater"}
 APP_LINKS = ("android", "iphone", "windows")
 # The issued file uses AmneziaWG 3.1 parameters; older AmneziaVPN releases cannot import it.
 # Kept as a tuple: a dotted four-part literal reads as an IPv4 address to check_public_tree.py.
@@ -46,14 +46,15 @@ def catalog(language):
             for key, value in words.items() if key.startswith("account.")}
 
 
-def person_page(request, status, headers=None):
+def person_page(request, status, headers=None, text=None):
     language = "en" if request.headers.get("Accept-Language", "").lower().startswith("en") else "ru"
     words = catalog(language)
+    text = text or PAGE_TEXT[status]
     return HTMLResponse(
         f'<!doctype html><html lang="{language}"><meta charset="utf-8">'
         '<meta name="viewport" content="width=device-width, initial-scale=1">'
         f'<title>{escape(words["title"])}</title><link rel="stylesheet" href="/account/account.css">'
-        f'<main><h1>{escape(words["title"])}</h1><p>{escape(words[PAGE_TEXT[status]])}</p>'
+        f'<main><h1>{escape(words["title"])}</h1><p>{escape(words[text])}</p>'
         f'<a class="action" href="/account/">{escape(words["back"])}</a></main></html>',
         status_code=status, headers={k: v for k, v in (headers or {}).items() if k.lower() == "retry-after"})
 
@@ -125,12 +126,20 @@ def browser_routes(store, membership, service, limits):
                 store.record_membership(Identity(telegram_id, "member"), fresh, source="chat_member")
         return access.eligible(member)
 
+    def allowed(member):
+        """Stored eligibility; a member who is out but not banned is asked again, so a return to
+        the group is noticed on the account page and not only on sign-in, issue or download."""
+        if access.eligible(member):
+            return True
+        row = store.db.execute("SELECT membership_state FROM members WHERE id=?", (member,)).fetchone()
+        return bool(row) and row[0] != "banned" and entitled(member)
+
     def authenticated(request, *, online=False):
         token = request.cookies.get(COOKIE, "")
         member = access.session_member(token)
         if not member:
             error(401, "session_expired")
-        if not (entitled(member) if online else access.eligible(member)):
+        if not (entitled(member) if online else allowed(member)):
             error(403, "access_denied")
         if not access.session_member(token):
             error(401, "session_expired")
@@ -142,7 +151,7 @@ def browser_routes(store, membership, service, limits):
             error(404, "not_found")
         words = catalog(language)
         member = access.session_member(request.cookies.get(COOKIE, ""))
-        if member and access.eligible(member):
+        if member and allowed(member):
             return words
         return {key: value for key, value in words.items() if key in PUBLIC_STRINGS}
 
@@ -244,14 +253,16 @@ def browser_routes(store, membership, service, limits):
         try:
             member = authenticated(request, online=True)
             if not issuer or not service.artifact_store:
-                error(503, "artifact_unavailable")
+                error(503, "file_temporarily_unavailable")
             # No lock: a download never waits for an SSH call. Rights and state are checked before
             # reading and again after, so a revoke that lands meanwhile still closes the file.
             return device_file(member, device, request)
         except HTTPException as exc:
             # The file is a plain link: a browser navigating to it gets a short page, the API JSON.
             if exc.status_code in PAGE_TEXT and "text/html" in request.headers.get("Accept", ""):
-                return person_page(request, exc.status_code, exc.headers)
+                # Only a damaged file needs a new one; a configuration or disk problem does not.
+                damaged = isinstance(exc.detail, dict) and exc.detail.get("code") == "ARTIFACT_UNAVAILABLE"
+                return person_page(request, exc.status_code, exc.headers, "fileError" if damaged else None)
             raise
 
     def live_profile(member, device):
@@ -271,8 +282,10 @@ def browser_routes(store, membership, service, limits):
             identity = ArtifactIdentity(*(record[k] for k in ("profile_id","member_id","server_id","version","endpoint_revision")))
             data = service.artifact_store.read(record["storage_key"], identity, sha256=record["sha256"],
                                                size_bytes=record["size_bytes"])
-        except (ArtifactStoreError, ProfileServiceError, OSError):
-            error(503, "artifact_unavailable")
+        except ArtifactStoreError:
+            error(503, "artifact_unavailable")  # unreadable or inconsistent file
+        except (ProfileServiceError, OSError):
+            error(503, "file_temporarily_unavailable")  # server configuration or disk
         authenticated(request)
         current = store.current_profile_artifact(row[0], member_id=member)
         if live_profile(member, device) != row or not current or current["id"] != record["id"]:

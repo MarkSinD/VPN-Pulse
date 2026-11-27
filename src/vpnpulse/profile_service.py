@@ -328,9 +328,10 @@ class ProfileService:
     def remove_device_peer(self, server_id: str, public_key: str, request_id: str, profile_id: str) -> bool:
         """Remove a device peer and confirm it is gone from both the file and the interface.
 
-        Returns True only when the helper explicitly reported that it changed nothing
-        (``changed: false``): together with the confirmed absence this proves the peer never
-        reached the server. Any other answer, including a missing field, returns False.
+        Returns True only when the helper explicitly reported that this removal changed nothing
+        (``changed: false``) and the peer is confirmed absent; any other answer, including a
+        missing field, returns False. A retried removal may also report ``changed: false``, so
+        callers rely on it only where no file was ever handed out (a failed issue).
         """
         result = self.provisioner.revoke(server_id=server_id, public_key=public_key,
                                          idempotency_key=request_id)
@@ -462,6 +463,7 @@ class ProfileService:
         credentials are durable by design and have no revoke path, so they are
         skipped instead of blocking AWG.  The job stays open, with a pause that
         grows to 60 minutes, while any AWG profile of the member is still live.
+        A member who is back in the group stops the job before the next device.
         """
         processed = failed = 0
         for job in self.store.due_lifecycle_jobs():
@@ -469,13 +471,17 @@ class ProfileService:
             for profile in self.store.member_profiles(job["member_id"]):
                 if profile["profile_kind"] != "awg" or profile["state"] in {"revoked", "failed"}:
                     continue
+                if not self.store.revocation_due(job["member_id"]):
+                    break
                 try:
                     self.revoke(member_id=job["member_id"], profile_id=profile["id"],
                                 idempotency_key=f"lifecycle:{job['id']}:{profile['id']}")
                 except Exception as error:
                     errors.append(error.code.upper() if isinstance(error, ProfileServiceError)
                                   else type(error).__name__)
-            if errors or self.store.live_awg_profile_count(job["member_id"]):
+            if not self.store.revocation_due(job["member_id"]):
+                self.store.cancel_lifecycle_job(job["id"])
+            elif errors or self.store.live_awg_profile_count(job["member_id"]):
                 self.store.finish_lifecycle_job(job["id"], error=(errors or ["PROFILES_REMAINING"])[0])
                 failed += 1
             else:

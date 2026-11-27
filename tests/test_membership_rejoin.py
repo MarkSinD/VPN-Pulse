@@ -1,4 +1,5 @@
 """Leave, ban and return: one rule set for bot events, the browser site and the owner."""
+from datetime import datetime, timedelta
 import io
 import json
 
@@ -35,7 +36,8 @@ def test_leave_seen_by_site_denies_now_and_revokes_after_grace(env):
     assert client.get(f"{BASE}/devices/{device}/file").status_code == 403
     assert client.get(f"{BASE}/devices").status_code == 403
     (state, due), = jobs(db)
-    assert state == "pending" and due > service.store.now().isoformat()
+    assert state == "pending"
+    assert datetime.fromisoformat(due.replace("Z", "+00:00")) >= service.store.now() + timedelta(hours=24)
     service.process_lifecycle_jobs()
     assert len(remote.peers) == 1
     source = db.execute("SELECT source FROM membership_events ORDER BY rowid DESC").fetchone()[0]
@@ -128,3 +130,21 @@ def test_owner_import_records_the_return_even_when_already_active(env):
     assert access.eligible(member)
     service.store.record_membership(Identity(1, "member"), "active", source="admin_import")
     assert db.execute("SELECT count(*) FROM membership_events").fetchone()[0] == before + 2
+
+
+def test_a_member_back_in_the_group_is_noticed_on_the_account_page(env):
+    db, service, member, access, issuer, remote = env
+    service.config["access"]["leave_grace_hours"] = 24
+    checker = Checker()
+    client = client_for(service, checker)
+    login(client, access, member)
+    device = access.add_device(member, "Phone")
+    issuer.issue(member, device, "s1", "browser:page-return")
+    checker.state = "left"
+    assert client.get(f"{BASE}/devices/{device}/file").status_code == 403
+    assert "devices" not in client.get(BASE + "/strings/ru").json()
+    checker.state = "active"
+    # The account page loads its texts and the device list; neither is an issue or a download.
+    assert "devices" in client.get(BASE + "/strings/ru").json()
+    assert client.get(BASE + "/devices").status_code == 200
+    assert state_of(db, member) == "active" and jobs(db)[0][0] == "cancelled"

@@ -31,10 +31,11 @@ admin-only issuance for this entry. Enable auto-grant for group members or creat
 The selected AWG entry issues new profiles through the device flow. Other Mini App entries keep their
 existing issuance mode.
 
-Keep the bot identity key stable. Sign-in, issuance and download ask Telegram directly. The answer
-goes through the same rules as a bot event: a leave blocks access at once and removes peers after
-`access.leave_grace_hours`; a ban removes peers and ends sessions at once. A fresh "member" answer
-restores a member who left and cancels the pending removal. An unavailable check keeps the stored state.
+Keep the bot identity key stable. Sign-in, issuance and download ask Telegram directly, and so does
+any account request from a member stored as out of the group. The answer goes through the same rules
+as a bot event: a leave blocks access at once and removes peers after `access.leave_grace_hours`; a ban
+removes peers and ends sessions at once. A fresh "member" answer restores a member who left and cancels
+the pending removal, also while it is running. An unavailable check keeps the stored state.
 The site never lifts a ban, and a Mini App login never undoes a recorded leave or ban; only a bot event
 or `vpn-pulse access import-member`, which always records the return, can. A suspended or revoked grant
 also blocks delivery.
@@ -89,7 +90,7 @@ A changed `endpoint_revision` makes the site build a new file version from the s
 PSK and address with the new parameters. The old version stays until the new one is committed, two
 simultaneous requests produce one version, repeated downloads return the same bytes, and removal
 deletes every version. If the old file cannot be read, the download explains that disconnecting and
-re-adding the device gives a new file.
+re-adding the device gives a new file; an invalid server entry or a disk error only asks to try later.
 
 ## The account site
 
@@ -114,7 +115,8 @@ On the VPN host the fixed helper needs its persistent configuration, live mutati
 `inspect_command` returning the AWG interface dump. Install it with
 `deploy/provisioner/install-provisioner.sh`; for `awg-host` pass `--awg-bin` (absolute path, default
 `/usr/bin/awg`) and `--managed-subnet` (the IPv4 network of `addresses`). A repeated installation keeps
-earlier values for options it does not receive, and `--dry-run` prints what it would write. The helper
+these two values when they are omitted; every other option, including `--enable-writes`, must be given
+again. `--dry-run` prints what it would write and works without read access to the old file. The helper
 keeps its 20 newest backups of the persistent file. Install the matching helper before enabling
 issuance. Preserve the SQLite DB, encrypted artifact directory and separate encryption key in the same
 recoverable backup generation.

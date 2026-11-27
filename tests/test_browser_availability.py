@@ -112,3 +112,14 @@ def test_a_revoke_during_the_file_read_closes_the_file(env, monkeypatch):
         return content
     monkeypatch.setattr(service.artifact_store, "read", revoke_meanwhile)
     assert client.get(f"{BASE}/devices/{phone}/file").status_code == 404
+
+
+def test_an_unknown_device_never_reaches_the_lock_map(env):
+    db, service, member, access, issuer, remote = env
+    client = client_for(service)
+    login(client, access, member)
+    for i in range(5):
+        response = client.post(f"{BASE}/devices/00000000-0000-4000-8000-00000000000{i}/profile",
+                               headers={"Idempotency-Key": f"unknown-{i:04d}"})
+        assert response.status_code == 404
+    assert service._device_locks == {}

@@ -2,6 +2,8 @@
 import json
 from pathlib import Path
 import secrets
+import shutil
+import subprocess
 import uuid
 
 from fastapi import HTTPException
@@ -76,7 +78,24 @@ def test_sign_in_hint_app_step_links_and_wording(account):
         assert all(not value.lower().startswith("отозвать") for key, value in words.items() if key.startswith("account."))
 
 
-def test_account_script_has_a_request_id_fallback():
-    script = (ROOT / "web" / "account" / "account.js").read_text(encoding="utf-8")
-    assert "crypto.getRandomValues" in script and "requestId()" in script
-    assert "|| crypto.randomUUID()" not in script
+@pytest.mark.skipif(shutil.which("node") is None, reason="node is not available")
+def test_request_id_fallback_builds_valid_uuids_without_random_uuid(tmp_path):
+    script = (ROOT / "web" / "account" / "account.js").read_text(encoding="utf-8").replace("\r\n", "\n")
+    start = script.index("function requestId()")
+    body = script[start:script.index("\n}\n", start) + 2]
+    probe = tmp_path / "probe.js"
+    probe.write_text("const crypto = {getRandomValues: a => require('crypto').getRandomValues(a)};\n" + body
+                     + "\nconst ids = Array.from({length: 500}, requestId);\n"
+                     "console.log(JSON.stringify({ok: ids.every(i => /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-"
+                     "[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(i)), unique: new Set(ids).size}));\n", encoding="utf-8")
+    result = subprocess.run([shutil.which("node"), str(probe)], capture_output=True, text=True, timeout=60)
+    assert json.loads(result.stdout) == {"ok": True, "unique": 500}
+
+
+def test_a_configuration_error_does_not_ask_to_disconnect_the_device(account):
+    service, client, device, checker = account
+    server = service.deployment["servers"]["s1"]
+    server["endpoint"], server["endpoint_revision"] = "not a host", "two"
+    text = page(client.get(f"{BASE}/devices/{device}/file", headers=HTML), 503)
+    assert "Попробуйте позже" in text and "Отключите" not in text
+    assert client.get(f"{BASE}/devices/{device}/file").json()["code"] == "FILE_TEMPORARILY_UNAVAILABLE"

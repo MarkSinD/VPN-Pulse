@@ -267,7 +267,7 @@ class SqliteStore:
                     "INSERT INTO membership_events VALUES (?, ?, ?, ?, 'active', NULL, ?, ?)",
                     (str(uuid.uuid4()), member_id, source, previous, _iso(now), _iso(now)),
                 )
-            self.db.execute("UPDATE access_lifecycle_jobs SET state='cancelled',updated_at=? WHERE member_id=? AND state IN ('pending','failed')",
+            self.db.execute("UPDATE access_lifecycle_jobs SET state='cancelled',updated_at=? WHERE member_id=? AND state IN ('pending','failed','running')",
                             (_iso(now), member_id))
             self._ensure_support_id(member_id)
         return member_id
@@ -335,7 +335,7 @@ class SqliteStore:
                     (str(uuid.uuid4()), member_id, source, previous, state, external_event_id, _iso(now), _iso(now)),
                 )
             if state == "active":
-                self.db.execute("UPDATE access_lifecycle_jobs SET state='cancelled',updated_at=? WHERE member_id=? AND state IN ('pending','failed')",
+                self.db.execute("UPDATE access_lifecycle_jobs SET state='cancelled',updated_at=? WHERE member_id=? AND state IN ('pending','failed','running')",
                                 (_iso(now), member_id))
             elif state in {"left", "banned"} and (previous != state or external_event_id or explicit_change):
                 grace = 0 if state == "banned" else int((self.config.get("access") or {}).get("leave_grace_hours", 24))
@@ -1791,15 +1791,34 @@ class SqliteStore:
             (*args, limit),
         ).fetchall()
         jobs = []
-        with self.db:
-            for row in rows:
-                changed = self.db.execute(
-                    f"UPDATE access_lifecycle_jobs SET state='running',attempts=attempts+1,updated_at=? WHERE id=? AND {due}",
-                    (_iso(now), row[0], *args),
-                ).rowcount
-                if changed:
-                    jobs.append({"id": row[0], "member_id": row[1], "kind": row[2], "attempt": row[3] + 1})
+        for row in rows:
+            # One transaction per job: databases written by older releases may hold two open jobs
+            # for one member, and the second claim then violates the one-running-job index. That
+            # job simply waits for the next pass instead of rolling back every other claim.
+            try:
+                with self.db:
+                    changed = self.db.execute(
+                        f"UPDATE access_lifecycle_jobs SET state='running',attempts=attempts+1,updated_at=? WHERE id=? AND {due}",
+                        (_iso(now), row[0], *args),
+                    ).rowcount
+            except sqlite3.IntegrityError as error:
+                if not _unique_conflict(error, "access_lifecycle_jobs.member_id"):
+                    raise
+                continue
+            if changed:
+                jobs.append({"id": row[0], "member_id": row[1], "kind": row[2], "attempt": row[3] + 1})
         return jobs
+
+    def revocation_due(self, member_id: str) -> bool:
+        """A revoke job may act only while the member is still out of the group."""
+        row = self.db.execute("SELECT membership_state FROM members WHERE id=?", (member_id,)).fetchone()
+        return bool(row) and (row[0] in {"left", "banned"} or self.explicitly_removed(member_id))
+
+    def cancel_lifecycle_job(self, job_id: str, *, now: datetime | None = None) -> None:
+        now = now or self.now()
+        with self.db:
+            self.db.execute("UPDATE access_lifecycle_jobs SET state='cancelled',updated_at=? WHERE id=? AND state='running'",
+                            (_iso(now), job_id))
 
     def requeue_running_lifecycle_jobs(self, *, now: datetime | None = None) -> int:
         """At worker start nothing can still be running: return interrupted jobs to the queue."""
@@ -1823,11 +1842,12 @@ class SqliteStore:
                 row = self.db.execute("SELECT attempts FROM access_lifecycle_jobs WHERE id=?", (job_id,)).fetchone()
                 delay_minutes = min(60, 2 ** min(6, max(0, (row[0] if row else 1) - 1)))
                 self.db.execute(
-                    "UPDATE access_lifecycle_jobs SET state='failed',last_error=?,due_at=?,updated_at=? WHERE id=?",
+                    "UPDATE access_lifecycle_jobs SET state='failed',last_error=?,due_at=?,updated_at=? WHERE id=? AND state='running'",
                     (error[:120], _iso(now + timedelta(minutes=delay_minutes)), _iso(now), job_id),
                 )
             else:
-                self.db.execute("UPDATE access_lifecycle_jobs SET state='completed',last_error=NULL,updated_at=? WHERE id=?",
+                # A return to the group may have cancelled the job meanwhile; keep that.
+                self.db.execute("UPDATE access_lifecycle_jobs SET state='completed',last_error=NULL,updated_at=? WHERE id=? AND state='running'",
                                 (_iso(now), job_id))
 
     def reserve_profile_revoke(self, member_id: str, profile_id: str, *, idempotency_key: str,

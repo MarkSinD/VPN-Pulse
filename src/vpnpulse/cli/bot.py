@@ -100,8 +100,9 @@ def command_bot(args: argparse.Namespace, out: Output) -> int:
             service = ProfileService(store, config, deployment, SshProvisioner(deployment),
                                      artifact_store=artifact_store)
             last_maintenance = 0.0
-            if not config["access"].get("browser_server_id"):
-                # This process owns lifecycle jobs; one left running by a previous run is stale.
+            if not args.once and not config["access"].get("browser_server_id"):
+                # The service bot owns lifecycle jobs; one left running by its previous run is
+                # stale. A manual --once run must not take over the jobs of the running service.
                 store.requeue_running_lifecycle_jobs()
             def maintenance() -> None:
                 nonlocal last_maintenance

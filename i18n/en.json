@@ -7,6 +7,7 @@
   "account.app": "First install the AmneziaVPN app, version {version} or newer.",
   "account.browser": "Open this page in Chrome or Safari, not inside a messenger. The link works once, and a messenger's built-in browser often cannot download the file.",
   "account.fileMissing": "File not found. Go back to your account and download it again.",
+  "account.fileLater": "The file is unavailable right now. Try again later or contact the owner.",
   "account.back": "Back to your account",
   "account.android": "Android — find the .conf in Files → Downloads. Tap + in AmneziaVPN and import the file.",
   "account.checking": "Checking…",

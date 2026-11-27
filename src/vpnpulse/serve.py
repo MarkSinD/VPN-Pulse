@@ -100,7 +100,6 @@ def build_app(config_path: Path, *, now=None, opener=None) -> FastAPI:
         profile_sender=TelegramProfileSender(token, opener=opener) if token else None,
         access_request_notifier=access_request_notifier,
     )
-    # Account texts are served by /api/v1/browser/strings, where the browser session cookie is visible.
     app.mount("/account", StaticFiles(directory=repo_root() / "web" / "account", html=True), name="account")
     static_dir = repo_root() / "docs" / "prototypes"
     if static_dir.exists():

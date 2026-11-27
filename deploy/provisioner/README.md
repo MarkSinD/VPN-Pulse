@@ -29,8 +29,9 @@ command element are root-owned configuration; request JSON can never select a pa
 
 `install-provisioner.sh` writes this file. For `awg-host` pass `--awg-bin` with the absolute path of
 the host `awg` binary (default `/usr/bin/awg`; the file must exist) and `--managed-subnet` with the
-IPv4 network the helper may issue from. A repeated installation without these options keeps the
-previous values; `--dry-run` prints the values it would write. Before every change the helper copies
+IPv4 network the helper may issue from. A repeated installation without these two options keeps their
+previous values; every other option, including `--enable-writes`, must be given again. `--dry-run`
+prints the values it would write. Before every change the helper copies
 the persistent file to `<file>.bak-<UTC stamp>` and keeps only its 20 newest copies; other files in
 that directory are never touched.
 

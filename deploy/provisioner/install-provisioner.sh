@@ -27,10 +27,15 @@ printf '%s' "$public_key" | grep -Eq '^ssh-(ed25519|rsa) [A-Za-z0-9+/=]+( .*)?$'
 root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 module="$root/src/vpnpulse/provisioner.py"
 [ -f "$module" ] || { echo "run from the VPN Pulse source tree" >&2; exit 2; }
-target=${VPN_PULSE_PROVISIONER_CONFIG:-/etc/vpn-pulse-provisioner/config.json}
+# The helper always reads this path; the override exists only for dry-run tests.
+target=/etc/vpn-pulse-provisioner/config.json
+if [ -n "${VPN_PULSE_PROVISIONER_CONFIG-}" ]; then
+  [ "$dry" = true ] || { echo "VPN_PULSE_PROVISIONER_CONFIG is accepted only with --dry-run" >&2; exit 2; }
+  target=$VPN_PULSE_PROVISIONER_CONFIG
+fi
 python=${PYTHON:-python3}
-# Settings not given now keep their values from the previous installation.
-resolved=$(TARGET=$target KIND=$kind AWG_BIN=$awg_bin SUBNET=$subnet "$python" - <<'PY'
+# --awg-bin and --managed-subnet, when omitted, keep their values from the previous installation.
+resolved=$(TARGET=$target KIND=$kind AWG_BIN=$awg_bin SUBNET=$subnet DRY=$dry "$python" - <<'PY'
 import ipaddress, json, os, sys
 previous = {}
 if os.path.exists(os.environ["TARGET"]):
@@ -38,7 +43,13 @@ if os.path.exists(os.environ["TARGET"]):
         with open(os.environ["TARGET"], encoding="utf-8") as source:
             previous = json.load(source)
     except (OSError, ValueError):
-        sys.exit("previous configuration is unreadable; pass --awg-bin and --managed-subnet explicitly")
+        # A non-root dry run cannot read the 0600 file; explicit options need nothing from it.
+        kind = os.environ["KIND"]
+        missing = (kind == "awg-host" and not os.environ["AWG_BIN"]) or (kind != "xray-reality" and not os.environ["SUBNET"])
+        if os.environ["DRY"] != "true" and missing:
+            sys.exit("previous configuration is unreadable; pass --awg-bin and --managed-subnet explicitly")
+        print("previous configuration unreadable; showing given values or defaults", file=sys.stderr)
+        previous = {}
 awg = os.environ["AWG_BIN"]
 old = (previous.get("live_command") or [""])[0] if previous.get("kind") == "awg-host" else ""
 awg = awg or (old if old.startswith("/") else "") or "/usr/bin/awg"

@@ -1,6 +1,7 @@
 """Revocation after leave/ban must run to completion: no attempt limit, no lost jobs."""
-from datetime import timedelta
+from datetime import datetime, timedelta
 
+from test_browser_issuing import env  # noqa: F401  (env is a fixture)
 from test_profile_service import KEY, NOW, FakeProvisioner, setup
 from vpnpulse.auth import Identity
 
@@ -28,7 +29,7 @@ def test_revoke_is_retried_without_attempt_limit_and_pause_stops_at_60_minutes(t
         assert service.process_lifecycle_jobs() == {"processed": 0, "failed": 1}
         state, _, due_at, updated_at = job_row(db)
         assert state == "failed"
-        pause = (service.store.now().fromisoformat(due_at.replace("Z", "+00:00")) - clock[0])
+        pause = datetime.fromisoformat(due_at.replace("Z", "+00:00")) - clock[0]
         pauses.append(int(pause.total_seconds() // 60))
         clock[0] += pause
     assert pauses[:7] == [1, 2, 4, 8, 16, 32, 60] and set(pauses[7:]) == {60}
@@ -100,3 +101,46 @@ def test_running_job_returns_to_queue_when_the_worker_starts(tmp_path):
     assert service.store.requeue_running_lifecycle_jobs() == 1
     assert job_row(db)[0] == "pending"
     assert service.process_lifecycle_jobs() == {"processed": 1, "failed": 0}
+
+
+def test_duplicate_open_jobs_from_older_releases_do_not_stop_revocation(tmp_path):
+    db, service, member = setup(tmp_path, FakeProvisioner())
+    service.issue(member_id=member, server_id="s1", public_key=KEY, idempotency_key="issue")
+    service.store.record_membership(Identity(1, "member"), "banned", source="chat_member", now=NOW)
+    # The old INSERT OR IGNORE added a second open job next to an abandoned failed one.
+    with db:
+        db.execute("UPDATE access_lifecycle_jobs SET state='failed',attempts=5")
+        db.execute("INSERT INTO access_lifecycle_jobs(id,member_id,kind,due_at,state,created_at,updated_at) "
+                   "VALUES ('second',?,'revoke_all',?,'pending',?,?)", (member, *[NOW.isoformat()] * 3))
+    assert service.process_lifecycle_jobs()["processed"] == 1
+    assert service.store.member_profiles(member)[0]["state"] == "revoked"
+
+
+def test_a_return_during_the_job_stops_it_before_the_next_device(env):
+    db, service, member, access, issuer, remote = env
+    for name in ("first", "second"):
+        issuer.issue(member, access.add_device(member, name), "s1", f"browser:return-{name}")
+    service.store.record_membership(Identity(1, "member"), "banned", source="chat_member", now=NOW)
+    original = remote.revoke
+
+    def return_meanwhile(**kwargs):
+        service.store.record_membership(Identity(1, "member"), "active", source="admin_import", now=NOW)
+        return original(**kwargs)
+    remote.revoke = return_meanwhile
+    service.process_lifecycle_jobs()
+    remote.revoke = original
+    states = sorted(p["state"] for p in service.store.member_profiles(member))
+    assert states == ["applied", "revoked"] and job_row(db)[0] == "cancelled"
+    service.process_lifecycle_jobs()
+    assert sorted(p["state"] for p in service.store.member_profiles(member)) == ["applied", "revoked"]
+
+
+def test_a_return_while_the_job_is_claimed_survives_a_restart(tmp_path):
+    db, service, member = setup(tmp_path, FakeProvisioner())
+    service.issue(member_id=member, server_id="s1", public_key=KEY, idempotency_key="issue")
+    service.store.record_membership(Identity(1, "member"), "banned", source="chat_member", now=NOW)
+    assert len(service.store.due_lifecycle_jobs()) == 1
+    service.store.record_membership(Identity(1, "member"), "active", source="admin_import", now=NOW)
+    assert service.store.requeue_running_lifecycle_jobs() == 0
+    assert service.process_lifecycle_jobs() == {"processed": 0, "failed": 0}
+    assert service.store.member_profiles(member)[0]["state"] == "applied"

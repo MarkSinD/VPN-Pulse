@@ -1,6 +1,8 @@
 """Failed attempts do not drain the pool; the helper and its installer keep their settings tidy."""
+import base64
 from datetime import timedelta
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -59,7 +61,7 @@ def test_helper_keeps_only_its_twenty_newest_backups(tmp_path, monkeypatch):
     monkeypatch.setattr(P, "_backup_target", lambda config, value, stamp: real(config, value, next(stamps)))
     keys = []
     for i in range(25):
-        key = __import__("base64").b64encode(bytes([i + 1]) * 32).decode()
+        key = base64.b64encode(bytes([i + 1]) * 32).decode()
         keys.append(key)
         helper.issue(server_id="s1", public_key=key, address=f"192.0.2.{i + 1}/32",
                      idempotency_key=f"browser:backup-{i:03d}")
@@ -73,11 +75,11 @@ def posix(path):
     return "/" + text[0].lower() + text[2:] if len(text) > 1 and text[1] == ":" else text
 
 
-def install(tmp_path, *args):
-    env = {**__import__("os").environ, "PYTHON": sys.executable.replace("\\", "/"),
+def install(tmp_path, *args, dry=True):
+    env = {**os.environ, "PYTHON": sys.executable.replace("\\", "/"),
            "VPN_PULSE_PROVISIONER_CONFIG": str(tmp_path / "config.json")}
     return subprocess.run([BASH, str(INSTALLER), "--public-key", KEY, "--kind", "awg-host",
-                           "--config", "/etc/amnezia/amneziawg/awg0.conf", "--dry-run", *args],
+                           "--config", "/etc/amnezia/amneziawg/awg0.conf", *(["--dry-run"] if dry else []), *args],
                           capture_output=True, text=True, env=env, timeout=60)
 
 
@@ -118,3 +120,19 @@ def test_installer_rejects_a_bad_awg_path_or_subnet(tmp_path, args, message):
     extra = ("--awg-bin", posix(awg)) if args and args[0] == "--managed-subnet" else ()
     result = install(tmp_path, *args, *extra)
     assert result.returncode != 0 and message in result.stderr
+
+
+@pytest.mark.skipif(BASH is None, reason="bash is not available")
+def test_installer_dry_run_works_without_reading_the_previous_file(tmp_path):
+    awg = tmp_path / "awg"
+    awg.write_text("", encoding="utf-8")
+    (tmp_path / "config.json").mkdir()  # unreadable like a root-only 0600 file for a normal user
+    result = install(tmp_path, "--awg-bin", posix(awg), "--managed-subnet", "10.8.1.0/24")
+    assert result.returncode == 0, result.stderr
+    assert "managed_subnet=10.8.1.0/24" in result.stdout and "unreadable" in result.stderr
+
+
+@pytest.mark.skipif(BASH is None, reason="bash is not available")
+def test_installer_accepts_the_config_path_override_only_in_a_dry_run(tmp_path):
+    result = install(tmp_path, dry=False)
+    assert result.returncode == 2 and "only with --dry-run" in result.stderr

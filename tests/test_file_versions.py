@@ -89,3 +89,20 @@ def test_damaged_old_file_is_a_clear_error_that_suggests_a_new_file(issued):
     page = client.get(f"{BASE}/devices/{device}/file", headers={"Accept": "text/html"})
     assert page.status_code == 503 and 'href="/account/"' in page.text and "Отключите устройство" in page.text
     assert artifact_states(db) == ["ready"] and calls == []
+
+
+def test_a_disk_error_during_the_list_rebuild_keeps_the_list(issued, monkeypatch):
+    db, service, client, device, first, calls = issued
+    monkeypatch.setattr(service.artifact_store, "put", lambda *a, **kw: (_ for _ in ()).throw(OSError("disk full")))
+    response = client.get(BASE + "/devices")
+    assert response.status_code == 200 and response.json()["devices"][0]["artifact_id"]
+    assert artifact_states(db) == ["ready"]
+
+
+def test_a_numeric_revision_is_rebuilt_once(issued):
+    db, service, client, device, first, calls = issued
+    service.deployment["servers"]["s1"]["endpoint_revision"] = 0
+    for _ in range(3):
+        client.get(BASE + "/devices")
+        client.get(f"{BASE}/devices/{device}/file")
+    assert artifact_states(db) == ["superseded", "ready"]

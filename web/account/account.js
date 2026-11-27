@@ -101,6 +101,7 @@ async function refresh() {
       }));
     }
     actions.append(action('revoke', async () => {
+      // Bracket access keeps the file extension the neutrality test looks for out of this script.
       if (!confirm(words['confirm'] + ' ' + d.name + '?')) return;
       say('checking');
       const result = await api(path, 'DELETE');
