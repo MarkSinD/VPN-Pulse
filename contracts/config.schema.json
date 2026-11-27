@@ -135,6 +135,16 @@
           "description": "AWG entry for browser issuance; its private deployment entry needs ula_prefix and allowed_ips with both 0.0.0.0/0 and ::/0 (see docs/browser-issuing.md)"
         },
         "browser_device_limit": { "type": "integer", "minimum": 1, "default": 3 },
+        "browser_app_links": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "Optional app store links shown in the account after sign-in; https only",
+          "properties": {
+            "android": { "type": "string", "pattern": "^https://[^\\s\"'<>]{1,500}$" },
+            "iphone": { "type": "string", "pattern": "^https://[^\\s\"'<>]{1,500}$" },
+            "windows": { "type": "string", "pattern": "^https://[^\\s\"'<>]{1,500}$" }
+          }
+        },
         "grants_enabled": {
           "type": "boolean",
           "default": false

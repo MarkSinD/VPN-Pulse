@@ -31,12 +31,37 @@ HEADERS = {"Cache-Control": "no-store", "Referrer-Policy": "no-referrer",
 # Before sign-in the account is a neutral personal page: only these texts are served without a
 # session. Everything that names the service, the app or the file type needs a browser session.
 PUBLIC_STRINGS = frozenset({"title", "enter", "invite", "needLink", "expired", "invalid", "wait",
-                            "error", "denied"})
+                            "error", "denied", "browser", "back", "fileMissing"})
+# Short pages for a browser that follows the file link; all of them stay neutral.
+PAGE_TEXT = {401: "expired", 403: "denied", 404: "fileMissing", 429: "wait", 503: "fileError"}
+APP_LINKS = ("android", "iphone", "windows")
+# The issued file uses AmneziaWG 3.1 parameters; older AmneziaVPN releases cannot import it.
+MIN_APP_VERSION = "5.0.1.5"
 
 
 def catalog(language):
     words = json.loads((repo_root() / "i18n" / f"{language}.json").read_text(encoding="utf-8"))
-    return {key[8:]: value for key, value in words.items() if key.startswith("account.")}
+    return {key[8:]: value.replace("{version}", MIN_APP_VERSION)
+            for key, value in words.items() if key.startswith("account.")}
+
+
+def person_page(request, status, headers=None):
+    language = "en" if request.headers.get("Accept-Language", "").lower().startswith("en") else "ru"
+    words = catalog(language)
+    return HTMLResponse(
+        f'<!doctype html><html lang="{language}"><meta charset="utf-8">'
+        '<meta name="viewport" content="width=device-width, initial-scale=1">'
+        f'<title>{escape(words["title"])}</title><link rel="stylesheet" href="/account/account.css">'
+        f'<main><h1>{escape(words["title"])}</h1><p>{escape(words[PAGE_TEXT[status]])}</p>'
+        f'<a class="action" href="/account/">{escape(words["back"])}</a></main></html>',
+        status_code=status, headers={k: v for k, v in (headers or {}).items() if k.lower() == "retry-after"})
+
+
+def app_links(config):
+    """Optional store links from access.browser_app_links; only https addresses are shown."""
+    links = (config.get("access") or {}).get("browser_app_links") or {}
+    return {name: url for name, url in links.items() if name in APP_LINKS and isinstance(url, str)
+            and re.fullmatch(r"https://[^\s\"'<>]{1,500}", url)} if isinstance(links, dict) else {}
 
 
 def error(status, code):
@@ -152,7 +177,8 @@ def browser_routes(store, membership, service, limits):
         member = authenticated(request)
         if issuer and service.artifact_store:
             issuer.refresh_member_files(member)  # local only: new server parameters, same keys
-        return {"devices": access.devices(member), "limit": store.config["access"].get("browser_device_limit", 3)}
+        return {"devices": access.devices(member), "limit": store.config["access"].get("browser_device_limit", 3),
+                "apps": app_links(store.config)}
 
     @router.post("/devices", status_code=201)
     def create_device(request: Request, payload: dict):
@@ -214,12 +240,18 @@ def browser_routes(store, membership, service, limits):
 
     @router.get("/devices/{device}/file")
     def download(device: str, request: Request):
-        member = authenticated(request, online=True)
-        if not issuer or not service.artifact_store:
-            error(503, "artifact_unavailable")
-        # No lock: a download never waits for an SSH call. Rights and state are checked before
-        # reading and again after, so a revoke that lands meanwhile still closes the file.
-        return device_file(member, device, request)
+        try:
+            member = authenticated(request, online=True)
+            if not issuer or not service.artifact_store:
+                error(503, "artifact_unavailable")
+            # No lock: a download never waits for an SSH call. Rights and state are checked before
+            # reading and again after, so a revoke that lands meanwhile still closes the file.
+            return device_file(member, device, request)
+        except HTTPException as exc:
+            # The file is a plain link: a browser navigating to it gets a short page, the API JSON.
+            if exc.status_code in PAGE_TEXT and "text/html" in request.headers.get("Accept", ""):
+                return person_page(request, exc.status_code, exc.headers)
+            raise
 
     def live_profile(member, device):
         return store.db.execute("""SELECT p.id FROM vpn_profiles p JOIN devices d ON d.id=p.device_id
@@ -239,14 +271,6 @@ def browser_routes(store, membership, service, limits):
             data = service.artifact_store.read(record["storage_key"], identity, sha256=record["sha256"],
                                                size_bytes=record["size_bytes"])
         except (ArtifactStoreError, ProfileServiceError, OSError):
-            if "text/html" in request.headers.get("Accept", ""):
-                language = "en" if request.headers.get("Accept-Language", "").lower().startswith("en") else "ru"
-                words = catalog(language)
-                return HTMLResponse(f'<!doctype html><html lang="{language}"><meta charset="utf-8">'
-                    '<meta name="viewport" content="width=device-width, initial-scale=1">'
-                    '<link rel="stylesheet" href="/account/account.css">'
-                    f'<main><h1>{escape(words["title"])}</h1><p>{escape(words["fileError"])}</p>'
-                    f'<a href="/account/">{escape(words["devices"])}</a></main></html>', status_code=503)
             error(503, "artifact_unavailable")
         authenticated(request)
         current = store.current_profile_artifact(row[0], member_id=member)

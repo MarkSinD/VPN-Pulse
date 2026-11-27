@@ -6,6 +6,14 @@ let lang = navigator.language.startsWith('en') ? 'en' : 'ru';
 let words, timer;
 let token = location.hash.slice(1);
 const say = key => { message.textContent = words[key] || words.error; };
+// Older browsers lack crypto.randomUUID; build a version 4 UUID from getRandomValues instead.
+function requestId() {
+  if (crypto.randomUUID) return crypto.randomUUID();
+  const b = crypto.getRandomValues(new Uint8Array(16));
+  b[6] = (b[6] & 0x0f) | 0x40; b[8] = (b[8] & 0x3f) | 0x80;
+  const h = Array.from(b, x => x.toString(16).padStart(2, '0')).join('');
+  return [h.slice(0, 8), h.slice(8, 12), h.slice(12, 16), h.slice(16, 20), h.slice(20)].join('-');
+}
 const el = (tag, text) => Object.assign(document.createElement(tag), {textContent: text || ''});
 async function api(path, method = 'GET', body, headers = {}) {
   const r = await fetch(base + path, {method, credentials: 'same-origin', cache: 'no-store',
@@ -46,6 +54,8 @@ function failure(e) {
 function login() {
   clearTimeout(timer);
   view.replaceChildren(el('p', words[token ? 'invite' : 'needLink']));
+  // The link works once and an in-app browser often cannot save the file.
+  if (token) view.append(el('p', words.browser));
   if (token) view.append(action('enter', async () => {
     history.replaceState(null, '', location.pathname);
     await api('/session', 'POST', {token});
@@ -57,7 +67,7 @@ function login() {
 async function refresh() {
   clearTimeout(timer);
   if (token) { login(); return; }
-  const {devices, limit} = await api('/devices');
+  const {devices, limit, apps = {}} = await api('/devices');
   view.replaceChildren(el('h2', words.devices));
   let pending = false;
   for (const d of devices.filter(x => !x.revoked_at)) {
@@ -81,7 +91,7 @@ async function refresh() {
         say('preparing');
         // Keep the same request ID until a definite response (a lost response is safe to retry).
         const slot = 'issue.' + d.id;
-        const id = sessionStorage.getItem(slot) || crypto.randomUUID();
+        const id = sessionStorage.getItem(slot) || requestId();
         sessionStorage.setItem(slot, id);
         try { await api(path + '/profile', 'POST', null, {'Idempotency-Key': id}); }
         catch (e) { if (e.code !== 'DEVICE_ALREADY_HAS_PROFILE') throw e; }
@@ -116,7 +126,17 @@ async function refresh() {
     };
     view.append(form);
   }
-  const help = el('details'); help.append(el('summary', words.help));
+  const help = el('details'); help.append(el('summary', words.help), el('p', words.app));
+  const stores = Object.entries(apps).filter(([, url]) => url.startsWith('https://'));
+  if (stores.length) {
+    const links = el('p', words.appLinks + ' ');
+    for (const [os, url] of stores) {
+      const a = el('a', {android: 'Android', iphone: 'iPhone', windows: 'Windows'}[os] || os);
+      a.href = url; a.rel = 'noopener noreferrer'; a.target = '_blank';
+      links.append(a, ' ');
+    }
+    help.append(links);
+  }
   for (const os of ['android','iphone','windows']) help.append(el('p', words[os]));
   view.append(help, action('logout', async () => { await api('/session', 'DELETE'); await loadWords(); login(); }));
   if (pending) timer = setTimeout(() => refresh().catch(failure), 5000);
