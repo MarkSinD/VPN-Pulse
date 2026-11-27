@@ -56,10 +56,45 @@ paths:
     get:
       operationId: listBrowserDevices
       summary: List own devices and profile states
+      description: >-
+        Files whose endpoint_revision differs from the deployment are rebuilt first, locally and
+        with the same keys and address; `update` marks a device whose new version was not
+        downloaded yet. `apps` holds the optional https store links from access.browser_app_links.
       security: [{ browserSession: [] }]
       responses:
         "200":
           description: List own devices and profile states
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [devices, limit, apps]
+                properties:
+                  limit: { type: integer, minimum: 1 }
+                  apps:
+                    type: object
+                    additionalProperties: false
+                    properties:
+                      android: { type: string, format: uri }
+                      iphone: { type: string, format: uri }
+                      windows: { type: string, format: uri }
+                  devices:
+                    type: array
+                    items:
+                      type: object
+                      required: [id, name, revoked_at, profile_id, profile_state, operation_id,
+                                 operation_state, artifact_id, downloaded, update]
+                      properties:
+                        id: { type: string, format: uuid }
+                        name: { type: string, maxLength: 64 }
+                        revoked_at: { type: [string, "null"], format: date-time }
+                        profile_id: { type: [string, "null"], format: uuid }
+                        profile_state: { type: [string, "null"] }
+                        operation_id: { type: [string, "null"], format: uuid }
+                        operation_state: { type: [string, "null"] }
+                        artifact_id: { type: [string, "null"], format: uuid }
+                        downloaded: { type: boolean }
+                        update: { type: boolean }
         default: { $ref: "#/components/responses/Problem" }
     post:
       operationId: createBrowserDevice
@@ -125,6 +160,10 @@ paths:
     get:
       operationId: downloadBrowserProfile
       summary: Download the authenticated attachment
+      description: >-
+        Serves the current file version, rebuilt first when the server's endpoint_revision changed;
+        never waits for the VPN host. With `Accept: text/html` the errors 401, 403, 404, 429 and 503
+        are short neutral pages with a link back to /account/; other clients get the JSON problem.
       security: [{ browserSession: [] }]
       parameters:
         - { in: path, name: device, required: true, schema: { type: string, format: uuid } }
@@ -133,6 +172,11 @@ paths:
           description: Download the authenticated attachment
           content:
             application/octet-stream: { schema: { type: string, format: binary } }
+        "401": { $ref: "#/components/responses/BrowserPage" }
+        "403": { $ref: "#/components/responses/BrowserPage" }
+        "404": { $ref: "#/components/responses/BrowserPage" }
+        "429": { $ref: "#/components/responses/BrowserPage" }
+        "503": { $ref: "#/components/responses/BrowserPage" }
         default: { $ref: "#/components/responses/Problem" }
   /sessions:
     post:
@@ -1088,6 +1132,11 @@ components:
       content:
         application/problem+json:
           schema: { $ref: "#/components/schemas/Problem" }
+    BrowserPage:
+      description: A short page for a browser (Accept text/html), otherwise the JSON problem
+      content:
+        text/html: { schema: { type: string } }
+        application/problem+json: { schema: { $ref: "#/components/schemas/Problem" } }
   schemas:
     BrowserOperation:
       type: object

@@ -13,7 +13,7 @@ from vpnpulse.profile_service import ProfileServiceError
     (lambda s: s.update(ula_prefix="fd00::/112"), "invalid_config_ula_prefix"),
     (lambda s: s["profile"].update(allowed_ips=["0.0.0.0/0"]), "invalid_config_allowed_ips"),
     (lambda s: s["profile"].update(allowed_ips=["::/0"]), "invalid_config_allowed_ips"),
-    (lambda s: s["profile"].update(allowed_ips="0.0.0.0/1, 128.0.0.0/1, ::/0"), "invalid_config_allowed_ips"),
+    (lambda s: s["profile"].update(allowed_ips="192.0.2.0/24, ::/0"), "invalid_config_allowed_ips"),
 ])
 def test_incomplete_ipv6_capture_stops_before_the_vpn_server(env, change, code):
     db, service, member, access, issuer, remote = env

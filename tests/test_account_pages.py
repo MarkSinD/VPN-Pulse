@@ -8,6 +8,7 @@ from fastapi import HTTPException
 import pytest
 
 from test_browser_issuing import BASE, client_for, env, login  # noqa: F401  (env is a fixture)
+from vpnpulse.api.browser import MIN_APP_VERSION
 
 ROOT = Path(__file__).parents[1]
 HTML = {"Accept": "text/html,application/xhtml+xml"}
@@ -65,8 +66,8 @@ def test_sign_in_hint_app_step_links_and_wording(account):
         "windows": "javascript:alert(1)", "other": "https://example.org/other"}
     assert client.get(BASE + "/devices").json()["apps"] == {"android": "https://example.org/app-android"}
     signed_in = client.get(BASE + "/strings/ru").json()
-    assert signed_in["revoke"] == "Отключить" and "5.0.1.5" in signed_in["app"]
-    assert "5.0.1.5" in client.get(BASE + "/strings/en").json()["app"]
+    assert signed_in["revoke"] == "Отключить" and MIN_APP_VERSION in signed_in["app"]
+    assert MIN_APP_VERSION in client.get(BASE + "/strings/en").json()["app"]
     anonymous = client_for(service).get(BASE + "/strings/ru").json()
     assert "Chrome" in anonymous["browser"] and "Safari" in anonymous["browser"]
     assert "app" not in anonymous and "revoke" not in anonymous

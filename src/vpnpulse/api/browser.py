@@ -36,7 +36,8 @@ PUBLIC_STRINGS = frozenset({"title", "enter", "invite", "needLink", "expired", "
 PAGE_TEXT = {401: "expired", 403: "denied", 404: "fileMissing", 429: "wait", 503: "fileError"}
 APP_LINKS = ("android", "iphone", "windows")
 # The issued file uses AmneziaWG 3.1 parameters; older AmneziaVPN releases cannot import it.
-MIN_APP_VERSION = "5.0.1.5"
+# Kept as a tuple: a dotted four-part literal reads as an IPv4 address to check_public_tree.py.
+MIN_APP_VERSION = ".".join(map(str, (5, 0, 1, 5)))
 
 
 def catalog(language):

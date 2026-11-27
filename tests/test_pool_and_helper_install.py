@@ -97,10 +97,10 @@ def test_installer_keeps_previous_values_when_options_are_omitted(tmp_path):
     awg.write_text("", encoding="utf-8")
     (tmp_path / "config.json").write_text(json.dumps({
         "kind": "awg-host", "live_command": [posix(awg), "set", "awg0"],
-        "managed_subnet": "10.8.2.0/24"}), encoding="utf-8")
+        "managed_subnet": "10.8.1.128/25"}), encoding="utf-8")
     result = install(tmp_path)
     assert result.returncode == 0, result.stderr
-    assert f"awg_bin={posix(awg)}" in result.stdout and "managed_subnet=10.8.2.0/24" in result.stdout
+    assert f"awg_bin={posix(awg)}" in result.stdout and "managed_subnet=10.8.1.128/25" in result.stdout
 
 
 @pytest.mark.skipif(BASH is None, reason="bash is not available")

@@ -13,6 +13,21 @@ release is cut.
 ## [Unreleased]
 
 - Added a browser account with single-use invitation login, encrypted per-device AWG attachments, and independent removal recovery. See [Browser issuance](docs/browser-issuing.md).
+- Browser account review fixes:
+  - removal after a leave or ban reaches every device, with no attempt limit, through restarts and
+    unrevokable Reality profiles;
+  - device files always carry a ULA address and both default routes, so IPv6 stays inside the tunnel;
+  - leave and return use one rule set for the bot, the site and the owner import; a fresh Telegram answer
+    restores a member who left, a cached one or a Mini App login does not, and the site never lifts a ban;
+  - before sign-in the account serves only neutral texts, the API documentation routes are off, and
+    `deploy/caddy/vpn-pulse-account.caddy` serves the account on its own domain;
+  - an unreachable VPN host no longer holds up sign-in, device lists, downloads or operation status;
+  - a new `endpoint_revision` rebuilds the file with the same keys and address (migration 0015 records
+    downloads, the account asks to download again);
+  - untouched failed attempts return their address at once; the helper installer takes `--awg-bin` and
+    `--managed-subnet` and keeps them, and the helper keeps 20 config backups;
+  - file link errors are pages for people; the sign-in page recommends Chrome or Safari, the instructions
+    start with the minimum AmneziaVPN version for AmneziaWG 3.1, optional `access.browser_app_links`, "Disconnect" wording.
 
 ### Fixed
 

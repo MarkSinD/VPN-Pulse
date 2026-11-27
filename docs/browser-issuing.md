@@ -7,25 +7,30 @@ the same encrypted profile again. Send each person their own link.
 
 ## Owner commands
 
-Run these commands locally on the application host with the normal service configuration.
-Use the exact member ID from the directory. The credential appears only in invite-create output.
+Run these commands on the application host as the service user (`vpn-pulse` with the standard
+installer), never as root: a command run as root creates SQLite `-wal`/`-shm` files that the service
+can no longer write. Use the normal service configuration and the exact member ID from the directory.
+The credential appears only in invite-create output.
 
 ```text
-vpn-pulse account find <support-code-or-name> --config <config>
-vpn-pulse account invite-create <member-id> https://example.invalid --config <config>
-vpn-pulse account invite-list <member-id> --config <config>
-vpn-pulse account invite-revoke <invitation-id> --config <config>
-vpn-pulse account devices <member-id> --config <config>
-vpn-pulse account device-revoke <member-id> <device-id> --config <config>
-vpn-pulse account sessions-revoke <member-id> --config <config>
+sudo -u vpn-pulse vpn-pulse account find <support-code-or-name> --config <config>
+sudo -u vpn-pulse vpn-pulse account invite-create <member-id> https://example.invalid --config <config>
+sudo -u vpn-pulse vpn-pulse account invite-list <member-id> --config <config>
+sudo -u vpn-pulse vpn-pulse account invite-revoke <invitation-id> --config <config>
+sudo -u vpn-pulse vpn-pulse account devices <member-id> --config <config>
+sudo -u vpn-pulse vpn-pulse account device-revoke <member-id> <device-id> --config <config>
+sudo -u vpn-pulse vpn-pulse account sessions-revoke <member-id> --config <config>
+sudo -u vpn-pulse vpn-pulse access import-member --telegram-id <id> --name <name> --config <config>
 ```
 
-## Configuration
+## Membership
 
 Select one AWG entry using `access.browser_server_id`. Set `access.browser_device_limit` (default 3).
 Enable member registry, grants, global issuance and server issuance. Disable maintenance and
 admin-only issuance for this entry. Enable auto-grant for group members or create an active grant.
-The selected AWG entry issues new profiles through the device flow. Other Mini App entries keep their existing issuance mode.
+The selected AWG entry issues new profiles through the device flow. Other Mini App entries keep their
+existing issuance mode.
+
 Keep the bot identity key stable. Sign-in, issuance and download ask Telegram directly. The answer
 goes through the same rules as a bot event: a leave blocks access at once and removes peers after
 `access.leave_grace_hours`; a ban removes peers and ends sessions at once. A fresh "member" answer
@@ -33,6 +38,8 @@ restores a member who left and cancels the pending removal. An unavailable check
 The site never lifts a ban, and a Mini App login never undoes a recorded leave or ban; only a bot event
 or `vpn-pulse access import-member`, which always records the return, can. A suspended or revoked grant
 also blocks delivery.
+
+## Deployment file
 
 Use the existing private access deployment file. Configure `artifact_store.enabled/root/key_file`,
 the bounded SSH provisioner and its pinned host key using the existing transport. The server entry needs
@@ -70,36 +77,73 @@ one IPv4 address, tunnelled IPv6 is dropped on the server, and the server needs 
 }
 ```
 
+## Changing the port or other server parameters
+
+1. Apply the new parameters on the VPN host (port, obfuscation values, DNS) and check them there.
+2. Put the same values into the server entry and set a new `endpoint_revision`.
+3. Restart the API. Nothing changes on the VPN host and no peer is touched.
+4. Ask people to open the account and download the file again. The account shows "Settings changed.
+   Download the file again" for every device that has not taken the new version yet.
+
+A changed `endpoint_revision` makes the site build a new file version from the stored private key,
+PSK and address with the new parameters. The old version stays until the new one is committed, two
+simultaneous requests produce one version, repeated downloads return the same bytes, and removal
+deletes every version. If the old file cannot be read, the download explains that disconnecting and
+re-adding the device gives a new file.
+
+## The account site
+
+The browser site requires HTTPS, local assets and one API process. Serve it on its own neutral domain
+with `deploy/caddy/vpn-pulse-account.caddy`: that domain passes only `/account`, `/account/*` and
+`/api/v1/browser/*`, sends `/` to `/account/` and answers 404 to everything else, including the Mini App.
+Before sign-in the page shows only neutral sign-in texts; the remaining texts come from
+`/api/v1/browser/strings/{language}` with the session. The API process serves no interactive
+documentation; `contracts/openapi.yaml` is the contract. Keep reverse-proxy and application body/cookie
+logging disabled.
+
+The sign-in page asks to open the link in Chrome or Safari rather than inside a messenger: the link
+works once and in-app browsers often cannot save the file. After sign-in the instructions start with
+installing AmneziaVPN at the minimum version AmneziaWG 3.1 files need
+(`MIN_APP_VERSION` in `src/vpnpulse/api/browser.py`). `access.browser_app_links` (`android`, `iphone`, `windows`,
+https only) adds store links there. A browser that follows the file link and gets 401, 403, 404, 429 or
+503 sees a short page in its language with a link back to the account; API clients get JSON.
+
+## VPN host helper
+
 On the VPN host the fixed helper needs its persistent configuration, live mutation command and
-`inspect_command` returning the AWG interface dump. `managed_subnet` optionally restricts issue addresses.
-Install the matching helper before enabling issuance. The browser site requires HTTPS, local assets and
-one API process. Serve it on its own neutral domain with `deploy/caddy/vpn-pulse-account.caddy`: that
-domain passes only `/account`, `/account/*` and `/api/v1/browser/*`, sends `/` to `/account/` and
-answers 404 to everything else, including the Mini App. Before sign-in the page shows only neutral
-sign-in texts; the remaining texts come from `/api/v1/browser/strings/{language}` with the session.
-The API process serves no interactive documentation; `contracts/openapi.yaml` is the contract. Keep reverse-proxy and application body/cookie logging disabled. Preserve the SQLite DB,
-encrypted artifact directory and separate encryption key in the same recoverable backup generation.
+`inspect_command` returning the AWG interface dump. Install it with
+`deploy/provisioner/install-provisioner.sh`; for `awg-host` pass `--awg-bin` (absolute path, default
+`/usr/bin/awg`) and `--managed-subnet` (the IPv4 network of `addresses`). A repeated installation keeps
+earlier values for options it does not receive, and `--dry-run` prints what it would write. The helper
+keeps its 20 newest backups of the persistent file. Install the matching helper before enabling
+issuance. Preserve the SQLite DB, encrypted artifact directory and separate encryption key in the same
+recoverable backup generation.
 
 ## Failure and removal
 
 The site generates a client X25519 pair. The helper supplies the PSK. Attachment publication commits
 after encrypted storage. The UI can repeat a download without creating a peer. If provisioning or storage
 fails after reservation, the worker removes the public key and verifies absence on disk and in the
-interface. Confirmed failure quarantines the address and permits another attempt. While removal is
-uncertain the operation is `needs_review`, the file stays unavailable and the address stays reserved.
+interface. Confirmed failure quarantines the address and permits another attempt; when the helper reports
+that it changed nothing (`changed: false`) and the peer is absent from both places, the address is
+reusable at once. While removal is uncertain the operation is `needs_review`, the file stays unavailable
+and the address stays reserved.
 
 The API worker revisits unfinished operations on startup and every minute. It also checks lifecycle
 jobs and reconciles registry, file and interface. Every remote change locks only its own device:
 sign-in, the device list, downloads and operation status never wait for the VPN host, and removing a
-device in the account handles only that device. Lifecycle removal has no attempt limit; the pause grows
-to 60 minutes and a job interrupted by a restart is picked up again. The allocator reuses addresses after quarantine expiry.
-For a stuck removal check the configured helper, interface dump and persistent file; restore connectivity
-and allow the worker to retry. Do not release the lease manually. A revoked device immediately loses
-download access, including while its peer removal is pending.
+device in the account handles only that device. Lifecycle removal handles each device on its own and has
+no attempt limit; the pause grows to 60 minutes, and a job interrupted by a restart is picked up again on
+startup or after ten minutes. Reality profiles have no removal path and do not hold up AWG removal. The
+allocator reuses addresses after quarantine expiry. For a stuck removal check the configured helper,
+interface dump and persistent file; restore connectivity and allow the worker to retry. Do not release
+the lease manually. A revoked device immediately loses download access, including while its peer removal
+is pending.
 
 ## Rollback
 
 Close new issuance, let pending removals finish, and revoke browser devices before taking the worker
 offline. Removing browser access alone does not remove live peers. Restore the previous application
-and matching pre-migration backup together if a schema rollback is necessary. A DB restore does not
-roll back the VPN host; compare the host and registry before reopening access.
+and matching pre-migration backup together if a schema rollback is necessary (migrations 0014 and 0015
+belong to this feature). A DB restore does not roll back the VPN host; compare the host and registry
+before reopening access.
