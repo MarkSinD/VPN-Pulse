@@ -35,5 +35,9 @@ prints the values it would write. Before every change the helper copies
 the persistent file to `<file>.bak-<UTC stamp>` and keeps only its 20 newest copies; other files in
 that directory are never touched.
 
-Inspect responses contain only counts and public-key fingerprints. Issue returns the newly generated
+Inspect responses contain no private keys or PSKs, but they are operator data, not public output:
+counts, public-key fingerprints and scoped peer IDs, each peer's allowed IPs, the client label and
+creation date from `clientsTable`, live traffic counters and the latest handshake time. Do not write
+them to shared logs. A change response may carry `"backup_cleanup": "failed"` when old backups could
+not be removed; the change itself succeeded. Issue returns the newly generated
 PSK once to the application for client delivery; it is not written to logs or the application DB.

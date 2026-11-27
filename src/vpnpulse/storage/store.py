@@ -241,14 +241,17 @@ class SqliteStore:
             raise RuntimeError("member registry requires a separate identity encryption key")
         now = now or self.now()
         lookup = self._member_hash(identity.telegram_user_id)
-        row = self.db.execute("SELECT id, membership_state FROM members WHERE telegram_user_hash = ?", (lookup,)).fetchone()
-        member_id = row[0] if row else str(uuid.uuid4())
-        previous = row[1] if row else None
-        if row and source == "session" and self.explicitly_removed(member_id):
-            self._touch_member(member_id, identity, now)
-            return member_id
         ciphertext = self.identity_cipher.encrypt(str(identity.telegram_user_id).encode())
         with self.db:
+            # Read and write in one immediate transaction: a ban written by the bot meanwhile wins.
+            if not self.db.in_transaction:
+                self.db.execute("BEGIN IMMEDIATE")
+            row = self.db.execute("SELECT id, membership_state FROM members WHERE telegram_user_hash = ?", (lookup,)).fetchone()
+            member_id = row[0] if row else str(uuid.uuid4())
+            previous = row[1] if row else None
+            if row and source == "session" and self.explicitly_removed(member_id):
+                self._touch_member(member_id, identity, now)
+                return member_id
             self.db.execute(
                 """
                 INSERT INTO members(id, telegram_id_ciphertext, telegram_user_hash, display_name, username,
@@ -280,6 +283,7 @@ class SqliteStore:
         source: str,
         external_event_id: str | None = None,
         now: datetime | None = None,
+        expected_state: str | None = None,
     ) -> str:
         """Apply an idempotent membership event and return the member id.
 
@@ -289,6 +293,12 @@ class SqliteStore:
         member's sessions. An owner import always records a return. A Mini App login (``session``)
         may rest on a cached or outage-time Telegram answer, so it never undoes an explicit leave or
         ban; only a bot event, a fresh Telegram answer or the owner can.
+
+        The API and the bot may write at the same time, so the read and the write share one
+        immediate transaction. ``expected_state`` (the browser site) applies the answer only if the
+        state is still the one seen before Telegram was asked: a ban recorded meanwhile wins. An
+        explicit event older than the newest explicit one (a delayed bot update) is kept in the
+        journal but does not change the state or the revoke jobs.
         """
         if state not in {"active", "left", "banned", "unknown"}:
             raise ValueError("invalid membership state")
@@ -296,24 +306,37 @@ class SqliteStore:
             raise ValueError("invalid membership source")
         if self.identity_cipher is None:
             raise RuntimeError("member registry requires a separate identity encryption key")
-        if external_event_id:
-            existing = self.db.execute("SELECT member_id FROM membership_events WHERE external_event_id = ?", (external_event_id,)).fetchone()
-            if existing:
-                return existing[0]
         now = now or self.now()
         lookup = self._member_hash(identity.telegram_user_id)
-        row = self.db.execute("SELECT id, membership_state FROM members WHERE telegram_user_hash = ?", (lookup,)).fetchone()
-        member_id = row[0] if row else str(uuid.uuid4())
-        previous = row[1] if row else None
-        if row and source == "session" and state == "active" and self.explicitly_removed(member_id):
-            self._touch_member(member_id, identity, now)
-            return member_id
-        # Eligibility reads the latest explicit event, so an explicit observation that differs from
-        # it is recorded even when the stored state already matches.
-        explicit_change = (source in self.EXPLICIT_MEMBERSHIP_SOURCES
-                           and self.last_explicit_membership(member_id) != state)
         ciphertext = self.identity_cipher.encrypt(str(identity.telegram_user_id).encode())
+        explicit = source in self.EXPLICIT_MEMBERSHIP_SOURCES
         with self.db:
+            if not self.db.in_transaction:
+                self.db.execute("BEGIN IMMEDIATE")
+            if external_event_id:
+                existing = self.db.execute("SELECT member_id FROM membership_events WHERE external_event_id = ?", (external_event_id,)).fetchone()
+                if existing:
+                    return existing[0]
+            row = self.db.execute("SELECT id, membership_state FROM members WHERE telegram_user_hash = ?", (lookup,)).fetchone()
+            member_id = row[0] if row else str(uuid.uuid4())
+            previous = row[1] if row else None
+            if expected_state is not None and previous != expected_state:
+                return member_id  # changed while Telegram was asked; the newer record stands
+            last = self._last_explicit_event(member_id) if row else None
+            if row and source == "session" and state == "active" and last and last[0] in {"left", "banned"}:
+                self._touch_member(member_id, identity, now)
+                return member_id
+            if row and explicit and last and _iso(now) < last[1]:
+                # A delayed event: journal it, keep the newer explicit state and its jobs.
+                self.db.execute(
+                    "INSERT INTO membership_events VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    (str(uuid.uuid4()), member_id, source, previous, state, external_event_id, _iso(now), _iso(self.now())),
+                )
+                self._touch_member(member_id, identity, now)
+                return member_id
+            # Eligibility reads the latest explicit event, so an explicit observation that differs from
+            # it is recorded even when the stored state already matches.
+            explicit_change = explicit and (last[0] if last else None) != state
             self.db.execute(
                 """
                 INSERT INTO members(id, telegram_id_ciphertext, telegram_user_hash, display_name, username,
@@ -348,24 +371,28 @@ class SqliteStore:
 
     EXPLICIT_MEMBERSHIP_SOURCES = ("admin_import", "chat_member")
 
-    def last_explicit_membership(self, member_id: str) -> str | None:
+    def _last_explicit_event(self, member_id: str) -> tuple[str, str] | None:
         row = self.db.execute(
-            """SELECT new_state FROM membership_events WHERE member_id=?
+            """SELECT new_state,occurred_at FROM membership_events WHERE member_id=?
                AND source IN ('admin_import','chat_member') ORDER BY occurred_at DESC,rowid DESC LIMIT 1""",
             (member_id,),
         ).fetchone()
-        return row[0] if row else None
+        return (row[0], row[1]) if row else None
+
+    def last_explicit_membership(self, member_id: str) -> str | None:
+        last = self._last_explicit_event(member_id)
+        return last[0] if last else None
 
     def explicitly_removed(self, member_id: str) -> bool:
         return self.last_explicit_membership(member_id) in {"left", "banned"}
 
     def _touch_member(self, member_id: str, identity: Identity, now: datetime) -> None:
-        with self.db:
-            self.db.execute(
-                "UPDATE members SET display_name=COALESCE(?,display_name),username=COALESCE(?,username),"
-                "last_seen_at=?,updated_at=? WHERE id=?",
-                (identity.display_name, identity.username, _iso(now), _iso(now), member_id),
-            )
+        """Refresh names and the last-seen time; the caller owns the transaction."""
+        self.db.execute(
+            "UPDATE members SET display_name=COALESCE(?,display_name),username=COALESCE(?,username),"
+            "last_seen_at=MAX(last_seen_at,?),updated_at=? WHERE id=?",
+            (identity.display_name, identity.username, _iso(now), _iso(now), member_id),
+        )
 
     def _open_revoke_job(self, member_id: str, *, due: datetime, now: datetime) -> None:
         """Keep exactly one open revoke job; a ban moves an already waiting job to now.
@@ -1784,7 +1811,10 @@ class SqliteStore:
         worker) and is claimed again; a revoke replay is idempotent.
         """
         now = now or self.now()
-        due = """((state IN ('pending','failed') AND due_at<=?) OR (state='running' AND updated_at<=?))"""
+        # A job whose member has another job running is skipped, so old duplicates cannot fill the page.
+        due = """((state IN ('pending','failed') AND due_at<=?) OR (state='running' AND updated_at<=?))
+                 AND NOT EXISTS (SELECT 1 FROM access_lifecycle_jobs r WHERE r.member_id=access_lifecycle_jobs.member_id
+                                 AND r.kind=access_lifecycle_jobs.kind AND r.state='running' AND r.id<>access_lifecycle_jobs.id)"""
         args = (_iso(now), _iso(now - timedelta(minutes=self.LIFECYCLE_STALE_MINUTES)))
         rows = self.db.execute(
             f"SELECT id,member_id,kind,attempts FROM access_lifecycle_jobs WHERE {due} ORDER BY due_at LIMIT ?",
@@ -1813,6 +1843,21 @@ class SqliteStore:
         """A revoke job may act only while the member is still out of the group."""
         row = self.db.execute("SELECT membership_state FROM members WHERE id=?", (member_id,)).fetchone()
         return bool(row) and (row[0] in {"left", "banned"} or self.explicitly_removed(member_id))
+
+    def lifecycle_job_running(self, job_id: str) -> bool:
+        row = self.db.execute("SELECT state FROM access_lifecycle_jobs WHERE id=?", (job_id,)).fetchone()
+        return bool(row) and row[0] == "running"
+
+    def keep_profile_after_cancelled_revoke(self, operation_id: str, profile_id: str, *,
+                                            now: datetime | None = None) -> None:
+        """The member came back and the peer is still on the server: close the removal, keep the profile."""
+        now = now or self.now()
+        with self.db:
+            self.db.execute("UPDATE profile_operations SET state='failed',error_code='MEMBER_RETURNED',updated_at=? "
+                            "WHERE id=? AND operation='revoke' AND state IN ('reserved','applying','needs_review')",
+                            (_iso(now), operation_id))
+            self.db.execute("UPDATE vpn_profiles SET state='applied',updated_at=? WHERE id=? "
+                            "AND state IN ('revoking','needs_review')", (_iso(now), profile_id))
 
     def cancel_lifecycle_job(self, job_id: str, *, now: datetime | None = None) -> None:
         now = now or self.now()

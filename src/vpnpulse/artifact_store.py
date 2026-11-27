@@ -27,6 +27,13 @@ class ArtifactStoreError(RuntimeError):
     """A safe error whose message never contains profile material or filesystem contents."""
 
 
+class ArtifactCorruptError(ArtifactStoreError):
+    """The artifact is missing, damaged or does not match its owner: only a new one helps.
+
+    Other ArtifactStoreErrors (for example a temporary read error) may pass on a retry.
+    """
+
+
 @dataclass(frozen=True)
 class ArtifactIdentity:
     profile_id: str
@@ -115,18 +122,22 @@ class EncryptedArtifactStore:
                 "size_bytes": len(content)}
 
     def read(self, storage_key: str, identity: ArtifactIdentity, *, sha256: str, size_bytes: int) -> bytes:
+        path = self._path(storage_key)
         try:
-            payload = self._path(storage_key).read_bytes()
-            if not payload.startswith(_MAGIC) or len(payload) < len(_MAGIC) + 13:
-                raise ArtifactStoreError("artifact is corrupt")
-            nonce = payload[len(_MAGIC):len(_MAGIC) + 12]
+            payload = path.read_bytes()
+        except FileNotFoundError as error:
+            raise ArtifactCorruptError("artifact is missing") from error
+        except OSError as error:
+            raise ArtifactStoreError("artifact is temporarily unreadable") from error
+        if not payload.startswith(_MAGIC) or len(payload) < len(_MAGIC) + 13:
+            raise ArtifactCorruptError("artifact is corrupt")
+        nonce = payload[len(_MAGIC):len(_MAGIC) + 12]
+        try:
             content = AESGCM(self.key).decrypt(nonce, payload[len(_MAGIC) + 12:], identity.aad())
-        except ArtifactStoreError:
-            raise
-        except (OSError, ValueError, InvalidTag) as error:
-            raise ArtifactStoreError("artifact is unavailable or corrupt") from error
+        except (ValueError, InvalidTag) as error:
+            raise ArtifactCorruptError("artifact is corrupt or bound to another key") from error
         if len(content) != size_bytes or not secrets.compare_digest(hashlib.sha256(content).hexdigest(), sha256):
-            raise ArtifactStoreError("artifact integrity check failed")
+            raise ArtifactCorruptError("artifact integrity check failed")
         return content
 
     def delete(self, storage_key: str) -> None:

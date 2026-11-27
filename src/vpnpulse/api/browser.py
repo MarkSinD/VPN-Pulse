@@ -7,6 +7,7 @@ import logging
 from html import escape
 import json
 import re
+import sqlite3
 from threading import Lock
 
 from fastapi import APIRouter, HTTPException, Request, Response
@@ -14,7 +15,7 @@ from fastapi.responses import HTMLResponse, JSONResponse
 from vpnpulse.cli.common import repo_root
 
 from vpnpulse.api.security import RateLimiter, client_address
-from vpnpulse.artifact_store import ArtifactIdentity, ArtifactStoreError
+from vpnpulse.artifact_store import ArtifactCorruptError, ArtifactIdentity, ArtifactStoreError
 from vpnpulse.auth import Identity
 from vpnpulse.browser_access import BrowserAccess
 from vpnpulse.browser_issuing import BrowserIssuer
@@ -123,7 +124,9 @@ def browser_routes(store, membership, service, limits):
             fresh = check(telegram_id) if telegram_id else None
             if fresh in ("active", "left", "banned") and (
                     fresh != row[0] or (fresh == "active" and access.explicitly_removed(member))):
-                store.record_membership(Identity(telegram_id, "member"), fresh, source="chat_member")
+                # Applied only if nothing (such as a ban from the bot) was recorded while asking.
+                store.record_membership(Identity(telegram_id, "member"), fresh, source="chat_member",
+                                        expected_state=row[0])
         return access.eligible(member)
 
     def allowed(member):
@@ -282,10 +285,10 @@ def browser_routes(store, membership, service, limits):
             identity = ArtifactIdentity(*(record[k] for k in ("profile_id","member_id","server_id","version","endpoint_revision")))
             data = service.artifact_store.read(record["storage_key"], identity, sha256=record["sha256"],
                                                size_bytes=record["size_bytes"])
-        except ArtifactStoreError:
-            error(503, "artifact_unavailable")  # unreadable or inconsistent file
-        except (ProfileServiceError, OSError):
-            error(503, "file_temporarily_unavailable")  # server configuration or disk
+        except ArtifactCorruptError:
+            error(503, "artifact_unavailable")  # missing, damaged or inconsistent: needs a new file
+        except (ArtifactStoreError, ProfileServiceError, OSError, sqlite3.Error):
+            error(503, "file_temporarily_unavailable")  # configuration, disk or database; retry later
         authenticated(request)
         current = store.current_profile_artifact(row[0], member_id=member)
         if live_profile(member, device) != row or not current or current["id"] != record["id"]:

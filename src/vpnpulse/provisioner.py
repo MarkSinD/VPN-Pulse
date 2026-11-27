@@ -175,16 +175,25 @@ def _write_target(config: dict, value: str, content: str) -> None:
 BACKUPS_KEPT = 20
 
 
+def _backup_stamp() -> str:
+    """UTC time with microseconds, so two changes within one second keep two copies."""
+    return datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+
+
 def _own_backups(path: str, names: list[str]) -> list[str]:
-    """Backups this helper wrote for ``path``, oldest first; any other file is left alone."""
-    pattern = re.compile(re.escape(PurePosixPath(path).name) + r"\.bak-\d{8}T\d{6}Z")
+    """Backups this helper wrote for ``path``, oldest first; any other file is left alone.
+
+    Older helpers wrote second-precision stamps; both forms are recognised.
+    """
+    pattern = re.compile(re.escape(PurePosixPath(path).name) + r"\.bak-\d{8}T\d{6}(?:\d{6})?Z")
     return sorted(name for name in names if pattern.fullmatch(name))
 
 
-def _backup_target(config: dict, value: str, stamp: str) -> None:
+def _backup_target(config: dict, value: str, stamp: str) -> bool:
     """Copy the target before a change and keep only the newest BACKUPS_KEPT copies.
 
-    The copies contain keys, so they must not pile up without limit.
+    The copies contain keys, so they must not pile up without limit. A failed copy stops the
+    change; a failed cleanup does not, and returns False so the response can report it.
     """
     path = _target_path(config, value)
     backup = f"{path}.bak-{stamp}"
@@ -197,16 +206,23 @@ def _backup_target(config: dict, value: str, stamp: str) -> None:
             raise ProvisionerError("container backup failed")
         listing = subprocess.run(["docker", "exec", str(container), "ls", "-1", directory],
                                  capture_output=True, text=True, timeout=15, check=False)
-        old = _own_backups(path, listing.stdout.splitlines())[:-BACKUPS_KEPT] if listing.returncode == 0 else []
+        if listing.returncode != 0:
+            return False
+        old = _own_backups(path, listing.stdout.splitlines())[:-BACKUPS_KEPT]
         if old:
-            subprocess.run(["docker", "exec", str(container), "rm", "-f", "--",
-                            *(f"{directory}/{name}" for name in old)],
-                           capture_output=True, text=True, timeout=15, check=False)
-    else:
-        shutil.copy2(path, backup)
-        folder = Path(path).parent
+            removed = subprocess.run(["docker", "exec", str(container), "rm", "-f", "--",
+                                      *(f"{directory}/{name}" for name in old)],
+                                     capture_output=True, text=True, timeout=15, check=False)
+            return removed.returncode == 0
+        return True
+    shutil.copy2(path, backup)
+    folder = Path(path).parent
+    try:
         for name in _own_backups(path, [item.name for item in folder.iterdir()])[:-BACKUPS_KEPT]:
             (folder / name).unlink(missing_ok=True)
+    except OSError:
+        return False
+    return True
 
 
 def _without_peer(text: str, public_key: str) -> tuple[str, bool]:
@@ -358,10 +374,10 @@ def _apply(request: dict[str, Any], config: dict[str, Any], config_path: Path,
         table = json.loads(table_original) if table_original is not None else None
         if table is not None:
             validate_clients_table(table)
-        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-        _backup_target(config, str(config_path), stamp)
+        stamp = _backup_stamp()
+        cleaned = _backup_target(config, str(config_path), stamp)
         if table_path:
-            _backup_target(config, str(table_path), stamp)
+            cleaned = _backup_target(config, str(table_path), stamp) and cleaned
         psk = base64.b64encode(secrets.token_bytes(32)).decode("ascii") if operation == "issue" else None
         changed_config = original.rstrip() + _peer_block(public_key, psk or "", str(allowed_ip)) if operation == "issue" else _without_peer(original, public_key)[0]
         try:
@@ -393,7 +409,8 @@ def _apply(request: dict[str, Any], config: dict[str, Any], config_path: Path,
                     "changed": True}
         journal[idem] = response
         _atomic_write(journal_path, json.dumps(journal, sort_keys=True, separators=(",", ":")) + "\n")
-        return {**response, **({"preshared_key": psk} if psk else {})}
+        return {**response, **({"preshared_key": psk} if psk else {}),
+                **({} if cleaned else {"backup_cleanup": "failed"})}
 
 
 def _reality_inbound(document: dict[str, Any], tag: str) -> dict[str, Any]:
@@ -455,8 +472,7 @@ def _execute_reality(request: dict[str, Any], config: dict[str, Any]) -> dict[st
                 target.write(candidate); target.flush()
             Path(candidate_name).chmod(0o600)
             _fixed_command(config, "test_command", candidate_name)
-            stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-            _backup_target(config, str(config_path), stamp)
+            cleaned = _backup_target(config, str(config_path), _backup_stamp())
             _write_target(config, str(config_path), candidate)
             try:
                 _fixed_command(config, "api_add_command", candidate_name)
@@ -476,7 +492,7 @@ def _execute_reality(request: dict[str, Any], config: dict[str, Any]) -> dict[st
                     "changed": existing is None}
         journal[idem] = response
         _atomic_write(journal_path, json.dumps(journal, sort_keys=True, separators=(",", ":")) + "\n")
-        return response
+        return {**response, **({} if cleaned else {"backup_cleanup": "failed"})}
 
 
 def _inspect_reality(config: dict[str, Any]) -> dict[str, Any]:

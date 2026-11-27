@@ -36,6 +36,9 @@ any account request from a member stored as out of the group. The answer goes th
 as a bot event: a leave blocks access at once and removes peers after `access.leave_grace_hours`; a ban
 removes peers and ends sessions at once. A fresh "member" answer restores a member who left and cancels
 the pending removal, also while it is running. An unavailable check keeps the stored state.
+The API and the bot may write at the same time: a site answer is applied only if nothing (such as a
+ban from the bot) was recorded while Telegram was asked, and a bot update older than the newest
+recorded leave, ban or return is kept in the journal without changing access.
 The site never lifts a ban, and a Mini App login never undoes a recorded leave or ban; only a bot event
 or `vpn-pulse access import-member`, which always records the return, can. A suspended or revoked grant
 also blocks delivery.
@@ -89,8 +92,9 @@ one IPv4 address, tunnelled IPv6 is dropped on the server, and the server needs 
 A changed `endpoint_revision` makes the site build a new file version from the stored private key,
 PSK and address with the new parameters. The old version stays until the new one is committed, two
 simultaneous requests produce one version, repeated downloads return the same bytes, and removal
-deletes every version. If the old file cannot be read, the download explains that disconnecting and
-re-adding the device gives a new file; an invalid server entry or a disk error only asks to try later.
+deletes every version. If the file is missing, damaged or bound to another key, the download explains
+that disconnecting and re-adding the device gives a new file; an invalid server entry, a temporary
+read error, a disk or database error only asks to try later.
 
 ## The account site
 
@@ -136,7 +140,11 @@ jobs and reconciles registry, file and interface. Every remote change locks only
 sign-in, the device list, downloads and operation status never wait for the VPN host, and removing a
 device in the account handles only that device. Lifecycle removal handles each device on its own and has
 no attempt limit; the pause grows to 60 minutes, and a job interrupted by a restart is picked up again on
-startup or after ten minutes. Reality profiles have no removal path and do not hold up AWG removal. The
+startup or after ten minutes. A return to the group stops it; a later leave starts its own job with its
+own grace. If the member returns while a removal is unconfirmed, the worker inspects the server: a peer
+still present in both the file and the interface is kept with its profile and file, and a peer already
+gone is removed for good, so that device needs a new file. Reality profiles have no removal path and do
+not hold up AWG removal. The
 allocator reuses addresses after quarantine expiry. For a stuck removal check the configured helper,
 interface dump and persistent file; restore connectivity and allow the worker to retry. Do not release
 the lease manually. A revoked device immediately loses download access, including while its peer removal

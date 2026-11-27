@@ -122,4 +122,4 @@ def test_an_unknown_device_never_reaches_the_lock_map(env):
         response = client.post(f"{BASE}/devices/00000000-0000-4000-8000-00000000000{i}/profile",
                                headers={"Idempotency-Key": f"unknown-{i:04d}"})
         assert response.status_code == 404
-    assert service._device_locks == {}
+    assert len(service._device_locks) == 0

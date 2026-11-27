@@ -11,6 +11,7 @@ import re
 import subprocess
 import threading
 from typing import Protocol
+import weakref
 from urllib.parse import quote, unquote, urlencode, urlsplit
 import uuid
 
@@ -49,15 +50,16 @@ class ProfileService:
         self.artifact_store = artifact_store
         self.owner_bundle_store = owner_bundle_store or (
             OwnerBundleStore(artifact_store.root / "owner-bundles") if artifact_store else None)
-        self._device_locks: dict[str, threading.RLock] = {}
+        # Weak values: a device's lock exists only while someone holds or waits for it.
+        self._device_locks: weakref.WeakValueDictionary = weakref.WeakValueDictionary()
         self._device_locks_guard = threading.Lock()
 
     def device_lock(self, device_id: str | None):
         """Lock that serializes remote changes of one device in this process.
 
         Only work on the same device waits; reads, downloads and other devices never wait for an
-        SSH call. One API process serves 20-30 people, so the map stays small. The lock object is
-        returned as is (not a generator context) so frozen ProfileServiceError passes through.
+        SSH call. The lock object is returned as is (not a generator context) so a frozen
+        ProfileServiceError passes through.
         """
         if not device_id:
             return nullcontext()
@@ -471,7 +473,8 @@ class ProfileService:
             for profile in self.store.member_profiles(job["member_id"]):
                 if profile["profile_kind"] != "awg" or profile["state"] in {"revoked", "failed"}:
                     continue
-                if not self.store.revocation_due(job["member_id"]):
+                # A return cancels this job; a later leave gets its own job and its own grace.
+                if not self.store.lifecycle_job_running(job["id"]) or not self.store.revocation_due(job["member_id"]):
                     break
                 try:
                     self.revoke(member_id=job["member_id"], profile_id=profile["id"],
@@ -479,6 +482,8 @@ class ProfileService:
                 except Exception as error:
                     errors.append(error.code.upper() if isinstance(error, ProfileServiceError)
                                   else type(error).__name__)
+            if not self.store.lifecycle_job_running(job["id"]):
+                continue
             if not self.store.revocation_due(job["member_id"]):
                 self.store.cancel_lifecycle_job(job["id"])
             elif errors or self.store.live_awg_profile_count(job["member_id"]):

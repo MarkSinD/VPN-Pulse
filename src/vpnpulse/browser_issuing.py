@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import ipaddress
 import re
+import sqlite3
 import threading
 import uuid
 from urllib.parse import urlsplit
@@ -12,7 +14,7 @@ from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
 from cryptography.hazmat.primitives.serialization import Encoding, NoEncryption, PrivateFormat, PublicFormat
 
 from vpnpulse.access_policy import issuance_decision
-from vpnpulse.artifact_store import ArtifactIdentity, ArtifactStoreError
+from vpnpulse.artifact_store import ArtifactCorruptError, ArtifactIdentity, ArtifactStoreError
 from vpnpulse.browser_access import BrowserAccess
 from vpnpulse.profile_service import ProfileServiceError, rebuilt_storage_key
 
@@ -163,8 +165,9 @@ class BrowserIssuer:
 
         A rebuild keeps the private key, PSK and address and takes the new server parameters, so
         the peer on the VPN server stays as it is and the server is not contacted. The old version
-        stays ready until the new one is committed. Raises ArtifactStoreError for an unreadable or
-        inconsistent old file and ProfileServiceError for an invalid server configuration.
+        stays ready until the new one is committed. Raises ArtifactCorruptError for a damaged or
+        inconsistent old file, ArtifactStoreError or OSError for a temporary storage problem and
+        ProfileServiceError for an invalid server configuration.
         """
         record = self.store.current_profile_artifact(profile, member_id=member)
         if not record or not self._stale(record):
@@ -210,7 +213,7 @@ class BrowserIssuer:
             if revision != self._revision(server):
                 try:
                     self.current_file(member, profile)
-                except (ArtifactStoreError, ProfileServiceError, OSError):
+                except (ArtifactStoreError, ProfileServiceError, OSError, sqlite3.Error):
                     pass  # the list still shows; the download reports the problem
 
     def _revision(self, server_id):
@@ -233,7 +236,7 @@ class BrowserIssuer:
             if not row or (public, address) != (row[0], row[1]) or len(base64.b64decode(psk, validate=True)) != 32:
                 raise ValueError("file does not match its profile")
         except (KeyError, ValueError, UnicodeError) as error:
-            raise ArtifactStoreError("artifact does not match its profile") from error
+            raise ArtifactCorruptError("artifact does not match its profile") from error
         return private, address, psk
 
     def _discard(self, artifact, key):
@@ -243,6 +246,26 @@ class BrowserIssuer:
             self.service.artifact_store.delete(key)
         except ArtifactStoreError:
             pass
+
+    def _keep_or_finish(self, op, profile, server, public):
+        """The member came back while a lifecycle removal was unconfirmed.
+
+        A peer still present in both the file and the interface is kept with its profile and file.
+        A peer already gone, or present in only one place, is removed for good; that device then
+        needs a new file. Without a clear inspection nothing changes until the next pass.
+        """
+        try:
+            observed = self.service.provisioner.inspect(server_id=server)
+        except Exception:
+            return
+        disk, live = observed.get("fingerprints"), observed.get("live_fingerprints")
+        if observed.get("live_checked") is not True or not isinstance(disk, list) or not isinstance(live, list):
+            return
+        fingerprint = hashlib.sha256(public.encode()).hexdigest()[:12]
+        if fingerprint in disk and fingerprint in live:
+            self.store.keep_profile_after_cancelled_revoke(op, profile)
+        else:
+            self._remove(op, profile, server, public, "revoke")
 
     def _remove(self, op, profile, server, public, action):
         self.store.set_profile_operation(op, "needs_review", error_code="REMOVAL_PENDING")
@@ -276,11 +299,16 @@ class BrowserIssuer:
         with self.service.device_lock(device):
             # Re-read under the lock: an issue that held it may have finished meanwhile.
             rows = self.store.db.execute(
-                """SELECT o.id,p.id,p.server_id,p.public_key,o.operation FROM profile_operations o
-                   JOIN vpn_profiles p ON p.id=o.profile_id WHERE p.device_id=?
+                """SELECT o.id,p.id,p.server_id,p.public_key,o.operation,o.idempotency_key,p.member_id,
+                          d.revoked_at FROM profile_operations o JOIN vpn_profiles p ON p.id=o.profile_id
+                   JOIN devices d ON d.id=p.device_id WHERE p.device_id=?
                    AND o.state IN ('reserved','applying','needs_review')""", (device,)).fetchall()
-            for row in rows:
-                self._remove(*row)
+            for op, profile, server, public, operation, key, member, revoked in rows:
+                if (operation == "revoke" and key.startswith("lifecycle:") and revoked is None
+                        and not self.store.revocation_due(member)):
+                    self._keep_or_finish(op, profile, server, public)
+                else:
+                    self._remove(op, profile, server, public, operation)
             rows = self.store.db.execute(
                 """SELECT p.member_id,p.id,p.server_id,p.public_key FROM vpn_profiles p
                    JOIN devices d ON d.id=p.device_id WHERE d.id=? AND d.revoked_at IS NOT NULL
