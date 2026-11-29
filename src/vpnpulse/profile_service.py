@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 import hashlib
 import json
+import logging
 import re
 import subprocess
 import threading
@@ -19,6 +20,8 @@ from vpnpulse.access_policy import issuance_decision
 from vpnpulse.artifact_store import ArtifactIdentity, ArtifactStoreError, EncryptedArtifactStore
 from vpnpulse.owner_bundle import OwnerBundleError, OwnerBundleStore
 from vpnpulse.storage.store import SqliteStore
+
+log = logging.getLogger(__name__)
 
 
 class Provisioner(Protocol):
@@ -591,4 +594,6 @@ class SshProvisioner:
             raise RuntimeError("invalid provisioner response") from error
         if remote.get("ok") is not True or remote.get("dry_run") is True:
             raise RuntimeError("provisioner did not apply request")
+        if remote.get("backup_cleanup") == "failed":
+            log.warning("provisioner on %s could not remove old backups", server_id)
         return remote, server

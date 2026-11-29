@@ -120,13 +120,15 @@ def browser_routes(store, membership, service, limits):
         # The site never lifts a ban: only a bot event or the owner can.
         if row and row[0] != "banned" and check:
             telegram_id = store.telegram_id_for_member(member)
-            # current_state asks Telegram directly; None (unavailable) keeps the stored state.
+            # current_state asks Telegram directly; None (unavailable) keeps the stored state. The
+            # answer is dated when it was asked, so a bot event from the wait counts as newer.
+            asked_at = store.now()
             fresh = check(telegram_id) if telegram_id else None
             if fresh in ("active", "left", "banned") and (
                     fresh != row[0] or (fresh == "active" and access.explicitly_removed(member))):
                 # Applied only if nothing (such as a ban from the bot) was recorded while asking.
                 store.record_membership(Identity(telegram_id, "member"), fresh, source="chat_member",
-                                        expected_state=row[0])
+                                        expected_state=row[0], now=asked_at)
         return access.eligible(member)
 
     def allowed(member):

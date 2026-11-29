@@ -37,8 +37,11 @@ as a bot event: a leave blocks access at once and removes peers after `access.le
 removes peers and ends sessions at once. A fresh "member" answer restores a member who left and cancels
 the pending removal, also while it is running. An unavailable check keeps the stored state.
 The API and the bot may write at the same time: a site answer is applied only if nothing (such as a
-ban from the bot) was recorded while Telegram was asked, and a bot update older than the newest
-recorded leave, ban or return is kept in the journal without changing access.
+ban from the bot) was recorded while Telegram was asked, and it is dated when Telegram was asked. A
+bot leave or return older than the newest recorded leave, ban or return is kept in the journal without
+changing access; a ban is always applied, since a later unban reaches the bot after it. The bot
+acknowledges a membership update only after it is written: a busy database or a disk error makes it
+fetch the update again.
 The site never lifts a ban, and a Mini App login never undoes a recorded leave or ban; only a bot event
 or `vpn-pulse access import-member`, which always records the return, can. A suspended or revoked grant
 also blocks delivery.
@@ -141,7 +144,8 @@ sign-in, the device list, downloads and operation status never wait for the VPN 
 device in the account handles only that device. Lifecycle removal handles each device on its own and has
 no attempt limit; the pause grows to 60 minutes, and a job interrupted by a restart is picked up again on
 startup or after ten minutes. A return to the group stops it; a later leave starts its own job with its
-own grace. If the member returns while a removal is unconfirmed, the worker inspects the server: a peer
+own grace, and an unconfirmed removal from the earlier leave waits for that grace too. Old duplicate
+jobs of one member are merged. If the member returns while a removal is unconfirmed, the worker inspects the server: a peer
 still present in both the file and the interface is kept with its profile and file, and a peer already
 gone is removed for good, so that device needs a new file. Reality profiles have no removal path and do
 not hold up AWG removal. The

@@ -19,6 +19,10 @@ release is cut.
   An unreachable VPN host blocks only the device being changed. A new `endpoint_revision` rebuilds the
   file with the same keys (migration 0015). The helper installer keeps `--awg-bin` and
   `--managed-subnet`. File link errors are short pages for people.
+- Membership: a ban is never dropped as a delayed event, the site dates its Telegram answer when it
+  asked, and the bot fetches a membership update again when its write fails. A retried old removal no
+  longer reopens a revoked profile or acts inside the grace of a new leave; old failed duplicates of a
+  pending revoke job are merged. A failed helper backup cleanup is logged.
 
 ### Fixed
 

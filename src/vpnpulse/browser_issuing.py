@@ -304,8 +304,9 @@ class BrowserIssuer:
                    JOIN devices d ON d.id=p.device_id WHERE p.device_id=?
                    AND o.state IN ('reserved','applying','needs_review')""", (device,)).fetchall()
             for op, profile, server, public, operation, key, member, revoked in rows:
+                # The member is back, or left again and a new grace is running: the new job decides.
                 if (operation == "revoke" and key.startswith("lifecycle:") and revoked is None
-                        and not self.store.revocation_due(member)):
+                        and (not self.store.revocation_due(member) or self.store.revoke_in_grace(member))):
                     self._keep_or_finish(op, profile, server, public)
                 else:
                     self._remove(op, profile, server, public, operation)

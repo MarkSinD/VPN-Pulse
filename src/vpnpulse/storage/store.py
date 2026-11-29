@@ -297,8 +297,10 @@ class SqliteStore:
         The API and the bot may write at the same time, so the read and the write share one
         immediate transaction. ``expected_state`` (the browser site) applies the answer only if the
         state is still the one seen before Telegram was asked: a ban recorded meanwhile wins. An
-        explicit event older than the newest explicit one (a delayed bot update) is kept in the
-        journal but does not change the state or the revoke jobs.
+        explicit join or leave older than the newest explicit event (a delayed bot update) is kept in
+        the journal but does not change the state or the revoke jobs. A ban is always applied: its
+        Telegram date may precede a site observation made while Telegram was being asked, and a later
+        unban reaches the bot after it in the same ordered update stream.
         """
         if state not in {"active", "left", "banned", "unknown"}:
             raise ValueError("invalid membership state")
@@ -326,7 +328,7 @@ class SqliteStore:
             if row and source == "session" and state == "active" and last and last[0] in {"left", "banned"}:
                 self._touch_member(member_id, identity, now)
                 return member_id
-            if row and explicit and last and _iso(now) < last[1]:
+            if row and explicit and last and state != "banned" and now < _dt(last[1]):
                 # A delayed event: journal it, keep the newer explicit state and its jobs.
                 self.db.execute(
                     "INSERT INTO membership_events VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
@@ -1467,8 +1469,8 @@ class SqliteStore:
             self.db.execute("UPDATE profile_operations SET state=?, error_code=?, updated_at=? WHERE id=?",
                             (state, error_code, _iso(now), operation_id))
             if profile_state:
-                self.db.execute("UPDATE vpn_profiles SET state=?, updated_at=? WHERE id=(SELECT profile_id FROM profile_operations WHERE id=?)",
-                                (profile_state, _iso(now), operation_id))
+                self.db.execute("UPDATE vpn_profiles SET state=?, updated_at=? WHERE id=(SELECT profile_id FROM profile_operations WHERE id=?) "
+                                "AND state<>'revoked'", (profile_state, _iso(now), operation_id))
 
     def fail_profile_issue(self, operation_id: str, *, error_code: str,
                            now: datetime | None = None, quarantine_hours: int = 24) -> None:
@@ -1817,7 +1819,7 @@ class SqliteStore:
                                  AND r.kind=access_lifecycle_jobs.kind AND r.state='running' AND r.id<>access_lifecycle_jobs.id)"""
         args = (_iso(now), _iso(now - timedelta(minutes=self.LIFECYCLE_STALE_MINUTES)))
         rows = self.db.execute(
-            f"SELECT id,member_id,kind,attempts FROM access_lifecycle_jobs WHERE {due} ORDER BY due_at LIMIT ?",
+            f"SELECT id,member_id,kind,attempts,state,due_at FROM access_lifecycle_jobs WHERE {due} ORDER BY due_at LIMIT ?",
             (*args, limit),
         ).fetchall()
         jobs = []
@@ -1834,10 +1836,33 @@ class SqliteStore:
             except sqlite3.IntegrityError as error:
                 if not _unique_conflict(error, "access_lifecycle_jobs.member_id"):
                     raise
+                if row[4] == "failed":
+                    self._merge_duplicate_lifecycle_job(row[0], row[1], row[2], row[5], now)
                 continue
             if changed:
                 jobs.append({"id": row[0], "member_id": row[1], "kind": row[2], "attempt": row[3] + 1})
         return jobs
+
+    def _merge_duplicate_lifecycle_job(self, job_id: str, member_id: str, kind: str, due_at: str,
+                                       now: datetime) -> None:
+        """A failed job shadowed by a pending one: keep the pending job with the earlier due time."""
+        with self.db:
+            pending = self.db.execute("SELECT id,due_at FROM access_lifecycle_jobs WHERE member_id=? AND kind=? "
+                                      "AND state='pending'", (member_id, kind)).fetchone()
+            if pending and _dt(due_at) < _dt(pending[1]):
+                self.db.execute("UPDATE access_lifecycle_jobs SET due_at=?,updated_at=? WHERE id=?",
+                                (due_at, _iso(now), pending[0]))
+            self.db.execute("UPDATE access_lifecycle_jobs SET state='cancelled',last_error='DUPLICATE',updated_at=? "
+                            "WHERE id=? AND state='failed'", (_iso(now), job_id))
+
+    def revoke_in_grace(self, member_id: str, now: datetime | None = None) -> bool:
+        """The member has an open revoke job that is not due yet: a new leave's grace is running."""
+        now = now or self.now()
+        rows = self.db.execute("SELECT state,due_at FROM access_lifecycle_jobs WHERE member_id=? "
+                               "AND state IN ('pending','failed','running')", (member_id,)).fetchall()
+        if not rows or any(state == "running" or _dt(due) <= now for state, due in rows):
+            return False
+        return True
 
     def revocation_due(self, member_id: str) -> bool:
         """A revoke job may act only while the member is still out of the group."""

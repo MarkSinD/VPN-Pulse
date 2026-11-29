@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import logging
+import sqlite3
 import time
 import urllib.error
 import urllib.parse
@@ -104,10 +105,16 @@ class TelegramBot:
             return 0
         replies = 0
         for update in updates:
-            self.offset = int(update.get("update_id", 0)) + 1
+            update_id = int(update.get("update_id", 0))
+            self.offset = update_id + 1
             if update.get("chat_member") and self.membership_handler:
                 try:
                     self.membership_handler(update)
+                except (sqlite3.Error, OSError):
+                    # Not recorded (busy database, disk): fetch this update again after the pause,
+                    # because a lost ban would keep the member's VPN.
+                    self.offset = update_id
+                    raise
                 except Exception as error:  # one malformed update must not stop the bot
                     log.error("membership update failed: %s", type(error).__name__)
                 continue
