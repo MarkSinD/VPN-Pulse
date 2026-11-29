@@ -1,11 +1,13 @@
-"""The bot's conversational side: answer `/start` with a button that opens the Mini App.
+"""The bot's conversational side: answer `/start` with the Mini App button or a personal account link.
 
 Everything else — outage and recovery messages — is sent by the monitoring loop through the
 notification queue; this process only listens. It is the single `getUpdates` consumer of the token
 (a second one would steal updates), reads only private-chat messages, replies to `/start` (and
-`/help`) in the installation's default language with one Web App button, and ignores every other
-update. When the access registry is enabled, the caller may record only the fact that `/start` or
-write access was granted; message text is never stored.
+`/help`) in the installation's default language and ignores every other update. Without a start
+handler the reply is one Web App button and the caller may record only the fact that `/start` or
+write access was granted. With a start handler (`vpnpulse.bot_invite`) the reply is a one-time
+account link for a member or a neutral text, and no contact is recorded, so a stranger is never
+stored. Message text is never stored.
 """
 from __future__ import annotations
 
@@ -40,6 +42,8 @@ class TelegramBot:
         maintenance: Callable[[], None] | None = None,
         coverage_chat_id: str | int | None = None,
         coverage_handler: Callable[[int], None] | None = None,
+        start_handler: Callable[[dict], str | None] | None = None,
+        undelivered_handler: Callable[[str], None] | None = None,
     ) -> None:
         self.token = token
         self.app_url = app_url
@@ -52,6 +56,10 @@ class TelegramBot:
         self.maintenance = maintenance
         self.coverage_chat_id = coverage_chat_id
         self.coverage_handler = coverage_handler
+        # With a start handler /start answers with a personal account link or a neutral text, never
+        # with the Mini App button.
+        self.start_handler = start_handler
+        self.undelivered_handler = undelivered_handler
         self._poll_count = 0
         self.offset: int | None = None
         self._stop = False
@@ -123,7 +131,7 @@ class TelegramBot:
             text = (message.get("text") or "").strip()
             if chat.get("type") != "private":
                 continue
-            if message.get("write_access_allowed") and self.contact_handler:
+            if message.get("write_access_allowed") and self.contact_handler and not self.start_handler:
                 try:
                     self.contact_handler(message)
                 except Exception as error:
@@ -134,12 +142,26 @@ class TelegramBot:
             command = text.split()[0].split("@")[0].lower()
             if command not in COMMANDS:
                 continue
-            if command == "/start" and self.contact_handler:
+            if command == "/start" and self.contact_handler and not self.start_handler:
                 try:
                     self.contact_handler(message)
                 except Exception as error:
                     log.error("bot contact update failed: %s", type(error).__name__)
-            if self.reply(chat["id"], self.default_language):  # the app has the language switch
+            if self.start_handler:
+                link = None
+                if command == "/start":
+                    try:
+                        link = self.start_handler(message)
+                    except Exception as error:  # a busy database or Telegram: the person may try again
+                        log.error("bot account link failed: %s", type(error).__name__)
+                if self.reply_link(chat["id"], self.default_language, link):
+                    replies += 1
+                elif link and self.undelivered_handler:
+                    try:
+                        self.undelivered_handler(link)
+                    except Exception as error:
+                        log.error("bot undelivered link cleanup failed: %s", type(error).__name__)
+            elif self.reply(chat["id"], self.default_language):  # the app has the language switch
                 replies += 1
         if replies:
             log.info("bot replied", extra={"event": "bot.reply", "details": {"replies": replies}})  # a count, never who
@@ -149,6 +171,12 @@ class TelegramBot:
     def reply(self, chat_id: int, lang: str) -> bool:
         keyboard = {"inline_keyboard": [[{"text": self.i18n.t(lang, "bot.open"), "web_app": {"url": self.app_url}}]]}
         return self._call("sendMessage", chat_id=chat_id, text=self.i18n.t(lang, "bot.start"), reply_markup=keyboard, disable_notification=True) is not None
+
+    def reply_link(self, chat_id: int, lang: str, link: str | None) -> bool:
+        """A personal account link for a member, otherwise a neutral text without the account address."""
+        text = self.i18n.t(lang, "bot.link", link=link) if link else self.i18n.t(lang, "bot.neutral")
+        return self._call("sendMessage", chat_id=chat_id, text=text, disable_notification=True,
+                          link_preview_options={"is_disabled": True}, protect_content=True) is not None
 
     # ---------- the loop ----------
     def stop(self) -> None:

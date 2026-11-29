@@ -26,6 +26,7 @@ access:
   browser_device_limit: 3
   # browser_server_id: primary-vpn  # opt in after configuring the private deployment;
   #   that entry needs ula_prefix and allowed_ips [0.0.0.0/0, ::/0] (docs/browser-issuing.md)
+  # browser_account_origin: https://account.example.org  # /start sends members a one-time account link
   # browser_app_links:            # optional, https only, shown in the account after sign-in
   #   android: https://example.org/app-android
   #   iphone: https://example.org/app-iphone

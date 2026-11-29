@@ -122,7 +122,7 @@ def browser_routes(store, membership, service, limits):
             telegram_id = store.telegram_id_for_member(member)
             # current_state asks Telegram directly; None (unavailable) keeps the stored state. The
             # answer is dated when it was asked, so a bot event from the wait counts as newer.
-            asked_at = store.now()
+            asked_at = store.now().replace(microsecond=0)
             fresh = check(telegram_id) if telegram_id else None
             if fresh in ("active", "left", "banned") and (
                     fresh != row[0] or (fresh == "active" and access.explicitly_removed(member))):

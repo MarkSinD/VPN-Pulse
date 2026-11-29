@@ -135,6 +135,11 @@
           "description": "AWG entry for browser issuance; its private deployment entry needs ula_prefix and allowed_ips with both 0.0.0.0/0 and ::/0 (see docs/browser-issuing.md)"
         },
         "browser_device_limit": { "type": "integer", "minimum": 1, "default": 3 },
+        "browser_account_origin": {
+          "type": "string",
+          "pattern": "^https://[A-Za-z0-9.-]{1,253}(:[0-9]{1,5})?/?$",
+          "description": "Public HTTPS origin of the browser account. With browser_server_id and the member registry, /start in a private chat sends a group member a one-time account link; others get a neutral text"
+        },
         "browser_app_links": {
           "type": "object",
           "additionalProperties": false,

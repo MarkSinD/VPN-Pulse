@@ -386,6 +386,8 @@
   "attention.probeSilent": "The {name} probe has been silent for {duration}.",
   "attention.probesNotEnrolled": "Probes are not enrolled: server state is confirmed only by member connections.",
   "bot.degraded": "🟡 {server}: has problems ({state})",
+  "bot.link": "Your personal account link: {link}\n\nIt works once and for 7 days. Open it in Chrome or Safari and do not forward it. For a new link, send /start again.",
+  "bot.neutral": "Hello! Access is given by a personal link. If you are expecting an invitation, write to the administrator.",
   "bot.open": "Open the status",
   "bot.recovered": "🟢 {server}: working again",
   "bot.start": "See whether the VPN servers work right now and which one to pick. Tap the button — the app opens inside Telegram.",

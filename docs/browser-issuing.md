@@ -5,6 +5,26 @@ in the browser until the visitor chooses Sign in. One invitation lasts seven day
 revocable 90-day member session. A new browser needs a new invitation. The same session can download
 the same encrypted profile again. Send each person their own link.
 
+## Links through the bot
+
+Set `access.browser_account_origin` to the public HTTPS origin of the account (with
+`browser_server_id` and the member registry). Then `/start` in a private chat with the bot asks
+Telegram whether the person is in the configured group or channel. A member gets a one-time account
+link in that chat, without a link preview and with forwarding protected. A new link revokes the
+member's unused older links, including ones the owner created, and a member gets at most five links a
+day, the owner's included; a link Telegram did not deliver is deleted and does not count. The member
+needs access to the selected server: enable `grants_enabled` and `auto_grant_members` or grant it
+by hand, otherwise the member gets the neutral text. Anyone else, a banned member, and everyone while
+Telegram cannot answer get the same neutral text without the account address. One person gets one
+Telegram question per 30 seconds. A person the registry does not know is stored only when Telegram
+confirms the membership, and in this mode the bot records no `/start` contacts. The answer follows
+the membership rules below and is dated when Telegram was asked: a leave or a ban of a known member is
+recorded, and the bot never lifts a ban. The Mini App button is not shown in this mode,
+so `app.public_url` is not needed. The bot must be an administrator of the channel to see joins and leaves.
+With the member registry but neither `browser_account_origin` nor `app.public_url`, the bot records joins
+and leaves from Telegram updates, stores nobody on `/start` and answers it with the neutral text, for
+example before the account opens.
+
 ## Owner commands
 
 Run these commands on the application host as the service user (`vpn-pulse` with the standard
