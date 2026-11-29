@@ -1,5 +1,5 @@
 [Unit]
-Description=VPN Pulse bot listener (/start → Mini App button)
+Description=VPN Pulse bot listener (/start, joins and leaves)
 Documentation=https://github.com/MarkSinD/VPN-Pulse
 After=network-online.target vpn-pulse-api.service
 Wants=network-online.target
