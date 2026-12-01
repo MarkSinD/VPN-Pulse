@@ -12,3 +12,6 @@ button,.action { cursor: pointer }
 #message:empty { display: none }
 details { margin: 1.5rem 0 }
 summary { cursor: pointer }
+.links { display: grid; gap: .5rem; margin-top: .75rem; }
+.link-row { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: .5rem; align-items: center; }
+.link-row input { min-width: 0; font: inherit; font-size: .85em; }

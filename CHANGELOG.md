@@ -12,6 +12,14 @@ release is cut.
 
 ## [Unreleased]
 
+- Browser account: per-device Xray clients (XHTTP and Reality) beside the AWG peer, with links in the
+  account and removal together with the device, a ban or a leave. The helper changes the running Xray
+  through its API and confirms every change with `inbounduser`. See [Browser issuance](docs/browser-issuing.md).
+- Security (acceptance review M-07): new devices are capped per day, removed ones included, so add and
+  remove cycles cannot empty the address pool; a ban is applied as soon as an unreachable VPN host is
+  back, instead of after the retry pause.
+- The helper keeps the owner and group of a file it replaces.
+
 - Added a browser account with single-use invitation login, encrypted per-device AWG attachments, and independent removal recovery. See [Browser issuance](docs/browser-issuing.md).
 - Browser account: removal after a leave or ban reaches every device without an attempt limit; a return
   to the group stops it. IPv6 always stays inside the tunnel. Leave and return follow one rule set for

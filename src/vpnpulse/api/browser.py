@@ -20,6 +20,7 @@ from vpnpulse.auth import Identity
 from vpnpulse.browser_access import BrowserAccess
 from vpnpulse.browser_issuing import BrowserIssuer
 from vpnpulse.profile_service import ProfileServiceError
+from vpnpulse.xray_issuing import XrayIssuer
 
 PREFIX = "/api/v1/browser"
 COOKIE = "account_session"
@@ -76,6 +77,7 @@ def browser_routes(store, membership, service, limits):
     server = store.config.get("access", {}).get("browser_server_id")
     access = BrowserAccess(store, server)
     issuer = BrowserIssuer(service) if service and server else None
+    xray = XrayIssuer(service) if issuer else None
     limiter, limiter_lock = RateLimiter(store.now), Lock()
 
     def maintenance():
@@ -192,8 +194,13 @@ def browser_routes(store, membership, service, limits):
         member = authenticated(request)
         if issuer and service.artifact_store:
             issuer.refresh_member_files(member)  # local only: new server parameters, same keys
-        return {"devices": access.devices(member), "limit": store.config["access"].get("browser_device_limit", 3),
-                "apps": app_links(store.config)}
+        items = access.devices(member)
+        offered = bool(xray and xray.available(server))
+        for item in items:
+            # The Xray clients sit beside the AWG peer: offered once the device has its file.
+            item["links"] = xray.state(item["id"], server) if offered else None
+        return {"devices": items, "limit": store.config["access"].get("browser_device_limit", 3),
+                "apps": app_links(store.config), "links": offered}
 
     @router.post("/devices", status_code=201)
     def create_device(request: Request, payload: dict):
@@ -204,7 +211,7 @@ def browser_routes(store, membership, service, limits):
         try:
             return {"id": access.add_device(member, name)}
         except ValueError as exc:
-            error(409 if str(exc) == "device_limit" else 422, str(exc))
+            error(409 if str(exc) in {"device_limit", "device_daily_limit"} else 422, str(exc))
 
     @router.delete("/devices/{device}", status_code=202)
     def revoke(device: str, request: Request):
@@ -223,8 +230,9 @@ def browser_routes(store, membership, service, limits):
             # Only this device; other unfinished work belongs to the background worker.
             issuer.settle(device)
         return {"state": "revoked" if not store.db.execute(
-            "SELECT 1 FROM vpn_profiles WHERE device_id=? AND state NOT IN ('failed','revoked')",
-            (device,)).fetchone() else "needs_review"}
+            "SELECT 1 FROM vpn_profiles WHERE device_id=? AND state NOT IN ('failed','revoked') "
+            "UNION SELECT 1 FROM device_xray WHERE device_id=? AND state<>'removed'",
+            (device, device)).fetchone() else "needs_review"}
 
     @router.post("/devices/{device}/profile")
     def issue(device: str, request: Request):
@@ -242,6 +250,43 @@ def browser_routes(store, membership, service, limits):
             error(404 if exc.code == "not_found" else 409 if exc.code in
                   {"idempotency_key_conflict","device_already_has_profile","address_pool_exhausted"} else 503, exc.code)
         return JSONResponse(result, status_code=201 if result["state"] == "applied" else 202)
+
+    def ready_device(member, device):
+        """Xray goes to a device whose AWG file is ready: one device, one set of credentials."""
+        row = store.db.execute("""SELECT d.name FROM devices d JOIN vpn_profiles p ON p.device_id=d.id
+            WHERE d.id=? AND d.member_id=? AND d.revoked_at IS NULL AND p.server_id=?
+            AND p.state IN ('applied','connected','delivered')""", (device, member, server)).fetchone()
+        if not row:
+            error(404, "not_found")
+        return row[0]
+
+    @router.post("/devices/{device}/links", status_code=201)
+    def issue_xray(device: str, request: Request):
+        member = authenticated(request, online=True)
+        if not xray or not xray.available(server):
+            error(503, "xray_unavailable")
+        ready_device(member, device)
+        if not access.ensure_grant(member):
+            error(403, "access_denied")
+        try:
+            return {"state": xray.issue(member, device, server)}
+        except ProfileServiceError as exc:
+            error(404 if exc.code == "not_found" else 503, exc.code)
+
+    @router.get("/devices/{device}/links")
+    def xray_links(device: str, request: Request):
+        member = authenticated(request, online=True)
+        if not xray or not xray.available(server):
+            error(503, "xray_unavailable")
+        name = ready_device(member, device)
+        try:
+            result = xray.links(member, device, server, name)
+        except ProfileServiceError as exc:
+            error(404 if exc.code == "not_found" else 503, exc.code)
+        except (ArtifactStoreError, OSError, sqlite3.Error, ValueError):
+            error(503, "xray_unavailable")
+        authenticated(request)  # rights checked again after reading, as for the file
+        return {"main": result["xhttp"], "backup": result["reality"]}
 
     @router.get("/operations/{operation}")
     def operation_status(operation: str, request: Request):

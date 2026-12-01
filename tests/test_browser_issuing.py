@@ -1,5 +1,6 @@
 """Offline acceptance of invitation redemption, device isolation and uncertain peer changes."""
 import base64
+from datetime import timedelta
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
 from pathlib import Path
@@ -415,3 +416,62 @@ def test_two_new_device_issuances_compete_for_last_slot(env):
         results = list(pool.map(enroll, (3,4)))
     assert sum(bool(x) for x in results) == 1
     assert len(remote.peers) == 1 and len(access.devices(member)) == 3
+
+
+
+def test_add_remove_cycles_cannot_drain_the_address_pool(env):
+    """M-07 С1: removed devices count towards a daily cap, so one member cannot empty the pool."""
+    db, service, member, access, issuer, remote = env
+    start = service.store.now()
+    clock = [start]
+    service.store.now = lambda: clock[0]
+    for i in range(6):
+        device = access.add_device(member, f"d{i}")
+        issuer.issue(member, device, "s1", f"cycle-{i}")
+        assert access.mark_revoked(member, device)
+        issuer.settle(device)
+    with pytest.raises(ValueError, match="device_daily_limit"):
+        access.add_device(member, "seventh")
+    # Six of the seven addresses wait in quarantine; one stays free for everyone else.
+    assert db.execute("SELECT COUNT(*) FROM address_leases WHERE state='quarantine'").fetchone()[0] == 6
+    clock[0] = start + timedelta(days=1, minutes=1)
+    assert access.add_device(member, "next day")
+
+
+def test_daily_device_cap_reaches_the_account_page(env):
+    db, service, member, access, issuer, remote = env
+    service.config["access"]["browser_device_daily_limit"] = 1
+    client = client_for(service)
+    login(client, access, member)
+    assert client.post(BASE + "/devices", json={"name": "one"}).status_code == 201
+    r = client.post(BASE + "/devices", json={"name": "two"})
+    assert r.status_code == 409 and r.json()["code"] == "DEVICE_DAILY_LIMIT"
+
+
+def test_ban_is_applied_as_soon_as_the_node_is_back(env):
+    """M-07 С2: the retry pause of a failed revoke is not a grace; a banned member keeps no peer."""
+    db, service, member, access, issuer, remote = env
+    start = service.store.now()
+    clock = [start]
+    service.store.now = lambda: clock[0]
+    device = access.add_device(member, "phone")
+    issuer.issue(member, device, "s1", "first")
+    assert len(remote.peers) == 1
+    service.store.record_membership(Identity(1, "member"), "banned", source="chat_member",
+                                    external_event_id="telegram:ban", now=start)
+    real_revoke, down = remote.revoke, [True]
+
+    def revoke(**kwargs):
+        if down[0]:
+            raise RuntimeError("node unreachable")
+        return real_revoke(**kwargs)
+
+    remote.revoke = revoke
+    service.process_lifecycle_jobs()
+    assert len(remote.peers) == 1
+    assert db.execute("SELECT state FROM access_lifecycle_jobs").fetchone()[0] == "failed"
+    down[0] = False
+    clock[0] = start + timedelta(seconds=30)  # node is back, the job's retry is still in the future
+    issuer.recover()
+    assert remote.peers == set()
+    assert db.execute("SELECT error_code FROM profile_operations WHERE operation='revoke'").fetchone()[0] != "MEMBER_RETURNED"

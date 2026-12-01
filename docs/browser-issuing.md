@@ -148,6 +148,37 @@ keeps its 20 newest backups of the persistent file. Install the matching helper 
 issuance. Preserve the SQLite DB, encrypted artifact directory and separate encryption key in the same
 recoverable backup generation.
 
+## Xray clients per device (XHTTP and Reality)
+
+An AWG host that also runs Xray with an XHTTP and a Reality inbound can give each device a VLESS
+client beside its AWG peer. One UUID per device serves both inbounds. The account shows the button
+after the device's AWG file is ready, and returns two links (`/devices/{id}/links`): XHTTP as `main`,
+Reality as `backup`. The public account script names neither protocol.
+
+- **Deployment file.** The server entry gets an `xray` block; links are built from it on every
+  request, so changing a port or the name needs no new client:
+
+  ```json
+  "xray": {"host": "vpn.example.org",
+           "xhttp": {"port": 443, "path": "/<random path>/", "mode": "stream-up"},
+           "reality": {"port": 8447, "public_key": "<x25519 public key>", "short_id": "<hex>",
+                       "flow": "xtls-rprx-vision-udp443"}}
+  ```
+
+- **VPN host.** Xray needs its API on loopback with the HandlerService
+  (`"api": {"tag": "api", "listen": "127.0.0.1:10085", "services": ["HandlerService"]}`). Install the
+  helper with `--xray-config /etc/vpn-v3/xray-server.json --xray-tags user-xhttp,user-reality
+  --xray-flow user-reality=xtls-rprx-vision`. The helper writes the client into both inbounds of the
+  file (owner and group kept), adds it to the running Xray and checks with `xray api inbounduser`.
+  Xray's own `adu`/`rmu` exit 0 even when nothing changed, so their exit code is never trusted.
+- **Secrets.** The UUID exists only in the encrypted artifact store and on the VPN host. The
+  database keeps a one-way reference and a neutral label (`vpnpulse-d-…` as the Xray "email").
+- **Removal.** Removing the device, a ban or a leave after the grace removes the client from the
+  file and from the running Xray. An unreachable host leaves the client `removing`; the background
+  pass finishes it, and the leave job stays open until no client is live.
+- **Return to the group.** Unlike the AWG peer, which a member who comes back within the grace keeps,
+  the Xray client is removed when the leave is due; the member asks for the links again.
+
 ## Failure and removal
 
 The site generates a client X25519 pair. The helper supplies the PSK. Attachment publication commits

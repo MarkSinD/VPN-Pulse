@@ -291,7 +291,8 @@ class BrowserIssuer:
                UNION SELECT p.device_id FROM vpn_profiles p JOIN devices d ON d.id=p.device_id
                WHERE d.revoked_at IS NOT NULL AND p.state IN ('applied','connected','delivered','revoking')"""
         ).fetchall()
-        for (device,) in devices:
+        from vpnpulse.xray_issuing import XrayIssuer
+        for device in sorted({row[0] for row in devices} | set(XrayIssuer(self.service).pending_devices())):
             self.settle(device)
 
     def settle(self, device):
@@ -305,7 +306,9 @@ class BrowserIssuer:
                    AND o.state IN ('reserved','applying','needs_review')""", (device,)).fetchall()
             for op, profile, server, public, operation, key, member, revoked in rows:
                 # The member is back, or left again and a new grace is running: the new job decides.
-                if (operation == "revoke" and key.startswith("lifecycle:") and revoked is None
+                banned = self.store.db.execute("SELECT 1 FROM members WHERE id=? AND membership_state='banned'",
+                                               (member,)).fetchone()
+                if (operation == "revoke" and key.startswith("lifecycle:") and revoked is None and not banned
                         and (not self.store.revocation_due(member) or self.store.revoke_in_grace(member))):
                     self._keep_or_finish(op, profile, server, public)
                 else:
@@ -318,3 +321,5 @@ class BrowserIssuer:
                 reservation = self.store.reserve_profile_revoke(member, profile, idempotency_key="device-" + profile)
                 if reservation["operation_id"]:
                     self._remove(reservation["operation_id"], profile, server, public, "revoke")
+            from vpnpulse.xray_issuing import XrayIssuer
+            XrayIssuer(self.service).settle_device(device)

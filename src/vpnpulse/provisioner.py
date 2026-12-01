@@ -117,7 +117,8 @@ def _locked(lock_path: Path):
 
 
 def _atomic_write(path: Path, content: str) -> None:
-    mode = path.stat().st_mode & 0o777 if path.exists() else 0o600
+    previous = path.stat() if path.exists() else None
+    mode = previous.st_mode & 0o777 if previous else 0o600
     fd, name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
     try:
         with open(fd, "w", encoding="utf-8", newline="\n") as target:
@@ -125,6 +126,9 @@ def _atomic_write(path: Path, content: str) -> None:
             target.flush()
             os.fsync(target.fileno())
         Path(name).chmod(mode)
+        # A service that reads the file through its group (Xray as vpn-xray) must still read it.
+        if previous and hasattr(os, "chown"):
+            os.chown(name, previous.st_uid, previous.st_gid)
         Path(name).replace(path)
     finally:
         Path(name).unlink(missing_ok=True)
@@ -523,12 +527,158 @@ def _inspect_reality(config: dict[str, Any]) -> dict[str, Any]:
                 "client_count": len(references)}
 
 
+XRAY_OPERATIONS = {"xray_add", "xray_remove"}
+XRAY_FLOW = re.compile(r"^[a-z0-9-]{1,40}$")
+
+
+def _xray_settings(config: dict[str, Any]) -> tuple[dict[str, Any], Path, list[str], dict[str, str]]:
+    """The optional `xray` block of an awg-host: per-device VLESS clients beside the AWG peers."""
+    xray = config.get("xray")
+    if not isinstance(xray, dict) or not isinstance(xray.get("persistent_config"), str):
+        raise ProvisionerError("xray operations not enabled")
+    tags = xray.get("inbound_tags")
+    if (not isinstance(tags, list) or not tags or len(set(tags)) != len(tags)
+            or not all(isinstance(tag, str) and SAFE_LABEL.fullmatch(tag) for tag in tags)):
+        raise ProvisionerError("invalid xray inbound tags")
+    flows = xray.get("flows") or {}
+    if not isinstance(flows, dict) or not all(tag in tags and isinstance(flow, str) and XRAY_FLOW.fullmatch(flow)
+                                              for tag, flow in flows.items()):
+        raise ProvisionerError("invalid xray flows")
+    return xray, Path(_target_path(xray, xray["persistent_config"])), tags, flows
+
+
+def _vless_inbound(document: dict[str, Any], tag: str) -> dict[str, Any]:
+    matches = [item for item in document.get("inbounds") or []
+               if isinstance(item, dict) and item.get("tag") == tag and item.get("protocol") == "vless"]
+    if len(matches) != 1:
+        raise ProvisionerError("xray inbound not found")
+    settings = matches[0].get("settings")
+    if not isinstance(settings, dict) or not isinstance(settings.get("clients"), list):
+        raise ProvisionerError("xray clients list not found")
+    return matches[0]
+
+
+def _xray_live_present(xray: dict[str, Any], tag: str, email: str) -> bool:
+    """Ask the running Xray. Its api commands exit 0 even when they fail, so only this read is trusted."""
+    result = _fixed_command(xray, "api_users_command", f"-tag={tag}", f"-email={email}")
+    return json.dumps(email) in result.stdout
+
+
+def _execute_xray(request: dict[str, Any], config: dict[str, Any]) -> dict[str, Any]:
+    xray, config_path, tags, flows = _xray_settings(config)
+    lock_path = Path(xray.get("lock_file") or f"{config_path}.vpn-pulse.lock")
+    journal_path = Path(xray.get("journal_file") or f"{config_path}.vpn-pulse-journal.json")
+    operation, client_id = request["operation"], request.get("client_id")
+    email = "vpnpulse-" + request["label"]
+    reference = hashlib.sha256(email.encode()).hexdigest()[:12]
+    with _locked(lock_path):
+        journal = json.loads(journal_path.read_text(encoding="utf-8")) if journal_path.exists() else {}
+        idem = request["idempotency_key"]
+        if idem in journal:
+            return {**journal[idem], "replayed": True}
+        # Labels are never reused: once removed, a label stays removed, so an add that arrives late
+        # (after a timeout on the site and the removal that followed) cannot bring the client back.
+        removed_labels = set(journal.get("__removed__") or [])
+        if operation == "xray_add" and email in removed_labels:
+            raise ProvisionerError("xray label was removed")
+        original = _read_target(xray, str(config_path))
+        try:
+            document = json.loads(original)
+        except json.JSONDecodeError as error:
+            raise ProvisionerError("invalid Xray config") from error
+        changed = False
+        for tag in tags:
+            clients = _vless_inbound(document, tag)["settings"]["clients"]
+            if any(not isinstance(item, dict) for item in clients):
+                raise ProvisionerError("invalid xray client in persistent config")
+            if operation == "xray_add":
+                if any((item.get("email") == email) != (item.get("id") == client_id) for item in clients):
+                    raise ProvisionerError("xray label or client id already used")
+                if not any(item.get("id") == client_id for item in clients):
+                    clients.append({"id": client_id, "email": email, **({"flow": flows[tag]} if tag in flows else {})})
+                    changed = True
+            elif any(item.get("email") == email for item in clients):
+                clients[:] = [item for item in clients if item.get("email") != email]
+                changed = True
+        if request.get("dry_run") is True or xray.get("writes_enabled", config.get("writes_enabled")) is not True:
+            return {"ok": True, "dry_run": True, "operation": operation, "credential_ref": reference,
+                    "would_change": changed}
+        candidate = json.dumps(document, ensure_ascii=False, indent=2) + "\n"
+        cleaned = True
+        live_changed = False
+        fd, scratch = tempfile.mkstemp(prefix="vpn-pulse-xray-", suffix=".json")
+        os.close(fd)
+        Path(scratch).chmod(0o600)
+        try:
+            if changed:
+                Path(scratch).write_text(candidate, encoding="utf-8")
+                _fixed_command(xray, "test_command", scratch)
+                cleaned = _backup_target(xray, str(config_path), _backup_stamp())
+                _write_target(xray, str(config_path), candidate)
+            try:
+                for tag in tags:
+                    present = _xray_live_present(xray, tag, email)
+                    if operation == "xray_add" and not present:
+                        inbound = _vless_inbound(document, tag)
+                        client = next(item for item in inbound["settings"]["clients"] if item.get("email") == email)
+                        # adu needs listen and port to build the inbound; only the new client goes in.
+                        Path(scratch).write_text(json.dumps({"inbounds": [{
+                            "tag": tag, "listen": inbound.get("listen"), "port": inbound.get("port"),
+                            "protocol": "vless", "settings": {"decryption": "none", "clients": [client]}}]}),
+                            encoding="utf-8")
+                        _fixed_command(xray, "api_add_command", scratch)
+                        live_changed = True
+                    elif operation == "xray_remove" and present:
+                        _fixed_command(xray, "api_remove_command", f"-tag={tag}", email)
+                        live_changed = True
+                    if _xray_live_present(xray, tag, email) != (operation == "xray_add"):
+                        raise ProvisionerError("live xray change not confirmed")
+            except Exception:
+                # Removal is monotonic: a retry finishes it. A failed add leaves nothing behind.
+                if operation == "xray_add":
+                    if changed:
+                        _write_target(xray, str(config_path), original)
+                    for tag in tags:
+                        with contextlib.suppress(Exception):
+                            _fixed_command(xray, "api_remove_command", f"-tag={tag}", email)
+                raise
+        finally:
+            Path(scratch).unlink(missing_ok=True)
+        readback = json.loads(_read_target(xray, str(config_path)))
+        for tag in tags:
+            count = sum(1 for item in _vless_inbound(readback, tag)["settings"]["clients"]
+                        if isinstance(item, dict) and item.get("email") == email
+                        and (operation == "xray_remove" or item.get("id") == client_id))
+            if count != (1 if operation == "xray_add" else 0):
+                raise ProvisionerError("xray persistent read-back failed")
+        response = {"ok": True, "operation": operation, "credential_ref": reference,
+                    "changed": changed or live_changed}
+        journal[idem] = response
+        if operation == "xray_remove":
+            journal["__removed__"] = sorted(removed_labels | {email})
+        _atomic_write(journal_path, json.dumps(journal, sort_keys=True, separators=(",", ":")) + "\n")
+        return {**response, **({} if cleaned else {"backup_cleanup": "failed"})}
+
+
+def _inspect_xray(config: dict[str, Any]) -> dict[str, Any]:
+    """Our clients (vpnpulse-*) in the persistent config, as references; UUIDs never leave the node."""
+    xray, config_path, tags, _ = _xray_settings(config)
+    document = json.loads(_read_target(xray, str(config_path)))
+    references: set[str] = set()
+    for tag in tags:
+        for item in _vless_inbound(document, tag)["settings"]["clients"]:
+            # Same reference as the add/remove responses: derived from the label, not the credential.
+            if isinstance(item, dict) and str(item.get("email") or "").startswith("vpnpulse-"):
+                references.add(hashlib.sha256(str(item["email"]).encode()).hexdigest()[:12])
+    return {"xray_checked": True, "xray_credential_refs": sorted(references)}
+
+
 def validate_request(request: dict[str, Any]) -> dict[str, Any]:
     allowed = {"operation", "public_key", "allowed_ip", "client_id", "label", "dry_run", "idempotency_key"}
     if set(request) - allowed:
         raise ProvisionerError("unknown request field")
     operation = request.get("operation")
-    if operation not in {"inspect", "issue", "revoke", "reality_issue"}:
+    if operation not in {"inspect", "issue", "revoke", "reality_issue", *XRAY_OPERATIONS}:
         raise ProvisionerError("unsupported operation")
     if operation in {"issue", "revoke"}:
         public_key = request.get("public_key")
@@ -545,17 +695,19 @@ def validate_request(request: dict[str, Any]) -> dict[str, Any]:
             raise ProvisionerError("invalid allowed_ip") from error
         if network.prefixlen != network.max_prefixlen:
             raise ProvisionerError("allowed_ip must describe one host")
-    if operation == "reality_issue":
+    if operation in {"reality_issue", "xray_add"} or (operation == "xray_remove" and "client_id" in request):
         try:
             parsed = uuid.UUID(str(request.get("client_id")), version=4)
         except (ValueError, AttributeError) as error:
             raise ProvisionerError("invalid reality client id") from error
         if str(parsed) != request.get("client_id"):
             raise ProvisionerError("invalid reality client id")
+    if operation in {"reality_issue", *XRAY_OPERATIONS}:
         if not isinstance(request.get("label"), str) or not SAFE_LABEL.fullmatch(request["label"]):
             raise ProvisionerError("invalid reality label")
         key = request.get("idempotency_key")
-        if not isinstance(key, str) or not re.fullmatch(r"[A-Za-z0-9._:-]{1,128}", key):
+        # "__…" names are the journal's own entries (the removed-label list), never a request key.
+        if not isinstance(key, str) or not re.fullmatch(r"[A-Za-z0-9._:-]{1,128}", key) or key.startswith("__"):
             raise ProvisionerError("invalid idempotency_key")
     return request
 
@@ -568,6 +720,10 @@ def execute(request: dict[str, Any], config: dict[str, Any]) -> dict[str, Any]:
         if config.get("kind") != "xray-reality":
             raise ProvisionerError("reality operation not enabled")
         return _execute_reality(request, config)
+    if request["operation"] in XRAY_OPERATIONS:
+        if config.get("kind") != "awg-host":
+            raise ProvisionerError("xray operation not enabled")
+        return _execute_xray(request, config)
     config_path = Path(config["persistent_config"])
     peers = parse_awg_config(_read_target(config, str(config_path)))
     table_count = None
@@ -636,7 +792,13 @@ def execute(request: dict[str, Any], config: dict[str, Any]) -> dict[str, Any]:
         else:
             live_peers_result = live_peers
         live = sorted(peer["fingerprint"] for peer in live_peers_result) if live_peers_result is not None else None
-        return {"ok": True, "peer_count": len(persistent_peers), "clients_table_count": table_count,
+        xray_view = {}
+        if config.get("kind") == "awg-host" and config.get("xray"):
+            try:
+                xray_view = _inspect_xray(config)
+            except Exception:  # AWG confirmations (bans included) must not depend on the Xray file
+                xray_view = {"xray_checked": False}
+        return {**xray_view, "ok": True, "peer_count": len(persistent_peers), "clients_table_count": table_count,
                 "fingerprints": persistent, "persistent_peers": persistent_peers,
                 "live_checked": live is not None,
                 "live_peer_count": len(live) if live is not None else None,

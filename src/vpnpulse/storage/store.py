@@ -1858,8 +1858,10 @@ class SqliteStore:
     def revoke_in_grace(self, member_id: str, now: datetime | None = None) -> bool:
         """The member has an open revoke job that is not due yet: a new leave's grace is running."""
         now = now or self.now()
+        # Only a pending job is a grace. A failed one waits for its retry, and that pause must not
+        # read as "the member left again", or a ban would keep its peer until the retry.
         rows = self.db.execute("SELECT state,due_at FROM access_lifecycle_jobs WHERE member_id=? "
-                               "AND state IN ('pending','failed','running')", (member_id,)).fetchall()
+                               "AND state IN ('pending','running')", (member_id,)).fetchall()
         if not rows or any(state == "running" or _dt(due) <= now for state, due in rows):
             return False
         return True

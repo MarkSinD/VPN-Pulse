@@ -49,6 +49,7 @@ function failure(e) {
   else if (e.status === 429) say('wait');
   else if (e.status === 403) say('denied');
   else if (e.code === 'DEVICE_LIMIT') say('limit');
+  else if (e.code === 'DEVICE_DAILY_LIMIT') say('dailyLimit');
   else say('error');
 }
 function login() {
@@ -64,14 +65,32 @@ function login() {
     await refresh();
   }));
 }
+function showLinks(card, pair) {
+  card.querySelector('.links')?.remove();
+  const box = el('div'); box.className = 'links';
+  box.append(el('p', words.linksHint));
+  for (const [key, label] of [['main', 'mainLink'], ['backup', 'backupLink']]) {
+    const row = el('div'); row.className = 'link-row';
+    const field = el('input'); field.readOnly = true; field.value = pair[key];
+    field.id = 'link-' + key + '-' + card.dataset.id; field.setAttribute('aria-label', words[label]);
+    const copy = el('button', words.copy); copy.type = 'button';
+    copy.onclick = async () => {
+      try { await navigator.clipboard.writeText(field.value); copy.textContent = words.copied; }
+      catch { field.focus(); field.select(); copy.textContent = words.selected; }
+    };
+    row.append(el('span', words[label]), field, copy);
+    box.append(row);
+  }
+  card.append(box);
+}
 async function refresh() {
   clearTimeout(timer);
   if (token) { login(); return; }
-  const {devices, limit, apps = {}} = await api('/devices');
+  const {devices, limit, apps = {}, links = false} = await api('/devices');
   view.replaceChildren(el('h2', words.devices));
   let pending = false;
   for (const d of devices.filter(x => !x.revoked_at)) {
-    const card = el('article');
+    const card = el('article'); card.dataset.id = d.id;
     const actions = el('div'); actions.className = 'actions';
     card.append(el('h2', d.name), actions);
     const path = '/devices/' + encodeURIComponent(d.id);
@@ -82,6 +101,13 @@ async function refresh() {
       link.href = base + path + '/file'; link.className = 'action';
       link.onclick = () => { setTimeout(() => refresh().catch(failure), 1500); };
       actions.append(link);
+      // The same device can also connect through a second app: two personal links.
+      if (links) actions.append(action('links', async () => {
+        if (d.links !== 'active') { say('preparing'); await api(path + '/links', 'POST'); d.links = 'active'; }
+        const pair = await api(path + '/links');
+        message.textContent = '';
+        showLinks(card, pair);
+      }));
     } else if (['reserved','needs_review','revoking'].includes(d.profile_state)) {
       actions.append(el('span', words[d.profile_state === 'reserved' ? 'preparing' : 'checking']));
       pending = true;

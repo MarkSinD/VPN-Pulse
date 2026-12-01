@@ -14,7 +14,7 @@ from test_store import CONFIG
 from vpnpulse.artifact_store import EncryptedArtifactStore
 
 ROOT = Path(__file__).parents[1]
-FORBIDDEN = ("vpn", "amnezia", "wireguard", ".conf")
+FORBIDDEN = ("vpn", "amnezia", "wireguard", ".conf", "xray", "xhttp", "reality", "vless", "happ")
 
 
 @pytest.fixture
@@ -56,10 +56,11 @@ def test_nothing_under_account_or_browser_api_names_the_service_without_a_sessio
     requests = [("GET", path) for path in (
         "/account", "/account/", "/account/index.html", "/account/account.js", "/account/account.css",
         "/account/missing.txt", "/account/strings/ru", BASE + "/strings/ru", BASE + "/strings/en",
-        BASE + "/strings/xx", BASE + "/devices", f"{BASE}/devices/{device}/file",
+        BASE + "/strings/xx", BASE + "/devices", f"{BASE}/devices/{device}/file", f"{BASE}/devices/{device}/links",
         f"{BASE}/operations/{operation}", BASE + "/unknown")]
     requests += [("POST", BASE + "/session"), ("POST", BASE + "/devices"),
-                 ("POST", f"{BASE}/devices/{device}/profile"), ("DELETE", f"{BASE}/devices/{device}"),
+                 ("POST", f"{BASE}/devices/{device}/profile"), ("POST", f"{BASE}/devices/{device}/links"),
+                 ("DELETE", f"{BASE}/devices/{device}"),
                  ("DELETE", BASE + "/session")]
     checked = 0
     for method, path in requests:

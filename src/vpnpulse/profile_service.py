@@ -487,9 +487,14 @@ class ProfileService:
                                   else type(error).__name__)
             if not self.store.lifecycle_job_running(job["id"]):
                 continue
+            # Per-device Xray clients end together with the AWG peers.
+            from vpnpulse.xray_issuing import XrayIssuer
+            xray = XrayIssuer(self)
+            if self.store.revocation_due(job["member_id"]) and xray.live_count(job["member_id"]):
+                errors.extend(xray.remove_member(job["member_id"]))
             if not self.store.revocation_due(job["member_id"]):
                 self.store.cancel_lifecycle_job(job["id"])
-            elif errors or self.store.live_awg_profile_count(job["member_id"]):
+            elif errors or self.store.live_awg_profile_count(job["member_id"]) or xray.live_count(job["member_id"]):
                 self.store.finish_lifecycle_job(job["id"], error=(errors or ["PROFILES_REMAINING"])[0])
                 failed += 1
             else:
@@ -570,6 +575,16 @@ class SshProvisioner:
         remote, _ = self._call(server_id, {"operation": "reality_issue", "client_id": client_id,
                                            "label": label, "idempotency_key": idempotency_key,
                                            "dry_run": False})
+        return remote
+
+    def xray_add(self, *, server_id: str, client_id: str, label: str, idempotency_key: str) -> dict:
+        remote, _ = self._call(server_id, {"operation": "xray_add", "client_id": client_id, "label": label,
+                                           "idempotency_key": idempotency_key, "dry_run": False})
+        return remote
+
+    def xray_remove(self, *, server_id: str, label: str, idempotency_key: str) -> dict:
+        remote, _ = self._call(server_id, {"operation": "xray_remove", "label": label,
+                                           "idempotency_key": idempotency_key, "dry_run": False})
         return remote
 
     def _call(self, server_id: str, request: dict) -> tuple[dict, dict]:

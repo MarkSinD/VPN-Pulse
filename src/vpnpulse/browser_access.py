@@ -105,13 +105,23 @@ class BrowserAccess:
         if not name or len(name) > 64 or not name.isprintable():
             raise ValueError("invalid_name")
         device = str(uuid4())
-        limit = self.store.config.get("access", {}).get("browser_device_limit", 3)
+        access = self.store.config.get("access", {})
+        limit = access.get("browser_device_limit", 3)
+        # Removed devices count here too: each removal keeps its address in quarantine, so a member
+        # who adds and removes devices in a loop would otherwise empty the pool for everyone.
+        daily = access.get("browser_device_daily_limit", 2 * limit)
+        now = self.store.now()
         with self.db:
-            n = self.db.execute("""INSERT INTO devices(id,member_id,name,created_at)
-                SELECT ?,?,?,? WHERE (SELECT COUNT(*) FROM devices WHERE member_id=? AND revoked_at IS NULL)<?""",
-                (device, member, name, _iso(self.store.now()), member, limit)).rowcount
-        if not n:
-            raise ValueError("device_limit")
+            self.db.execute("BEGIN IMMEDIATE")
+            active, recent = self.db.execute(
+                "SELECT COALESCE(SUM(revoked_at IS NULL),0),COALESCE(SUM(created_at>?),0) FROM devices WHERE member_id=?",
+                (_iso(now - timedelta(days=1)), member)).fetchone()
+            if active >= limit:
+                raise ValueError("device_limit")
+            if recent >= daily:
+                raise ValueError("device_daily_limit")
+            self.db.execute("INSERT INTO devices(id,member_id,name,created_at) VALUES (?,?,?,?)",
+                            (device, member, name, _iso(now)))
         return device
 
     def mark_revoked(self, member, device):

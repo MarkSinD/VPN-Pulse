@@ -24,6 +24,7 @@ telegram:
 access:
   member_registry_enabled: false
   browser_device_limit: 3
+  # browser_device_daily_limit: 6  # new devices per member per 24 h, removed ones included (default 2 × limit)
   # browser_server_id: primary-vpn  # opt in after configuring the private deployment;
   #   that entry needs ula_prefix and allowed_ips [0.0.0.0/0, ::/0] (docs/browser-issuing.md)
   # browser_account_origin: https://account.example.org  # /start sends members a one-time account link

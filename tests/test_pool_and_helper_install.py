@@ -136,3 +136,16 @@ def test_installer_dry_run_works_without_reading_the_previous_file(tmp_path):
 def test_installer_accepts_the_config_path_override_only_in_a_dry_run(tmp_path):
     result = install(tmp_path, dry=False)
     assert result.returncode == 2 and "only with --dry-run" in result.stderr
+
+
+@pytest.mark.skipif(BASH is None, reason="bash is not available")
+def test_installer_keeps_the_xray_block_unless_asked_to_remove_it(tmp_path):
+    """Review finding 2: losing the block silently would make every Xray removal fail."""
+    awg = tmp_path / "awg"
+    awg.write_text("", encoding="utf-8")
+    (tmp_path / "config.json").write_text(json.dumps({
+        "kind": "awg-host", "live_command": [posix(awg), "set", "awg0"], "managed_subnet": "10.8.1.0/24",
+        "xray": {"persistent_config": "/etc/xray.json", "inbound_tags": ["a"]}}), encoding="utf-8")
+    assert "xray=keep" in install(tmp_path).stdout
+    assert "xray=none" in install(tmp_path, "--remove-xray").stdout
+    assert "xray=new" in install(tmp_path, "--xray-config", "/etc/x.json", "--xray-tags", "a,b").stdout

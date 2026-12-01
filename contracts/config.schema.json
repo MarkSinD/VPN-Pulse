@@ -135,6 +135,7 @@
           "description": "AWG entry for browser issuance; its private deployment entry needs ula_prefix and allowed_ips with both 0.0.0.0/0 and ::/0 (see docs/browser-issuing.md)"
         },
         "browser_device_limit": { "type": "integer", "minimum": 1, "default": 3 },
+        "browser_device_daily_limit": { "type": "integer", "minimum": 1, "description": "new devices per member in 24 hours, removed ones included; default twice browser_device_limit" },
         "browser_account_origin": {
           "type": "string",
           "pattern": "^https://[A-Za-z0-9.-]{1,253}(:[0-9]{1,5})?/?$",
