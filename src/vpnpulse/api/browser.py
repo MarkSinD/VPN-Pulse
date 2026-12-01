@@ -12,6 +12,7 @@ import json
 import re
 import sqlite3
 from threading import Lock
+from uuid import uuid4
 
 from fastapi import APIRouter, HTTPException, Request, Response
 from fastapi.responses import HTMLResponse, JSONResponse
@@ -259,6 +260,74 @@ def browser_routes(store, membership, service, limits, bot_token=None):
         fresh = bool(row) and (row[2] is None or row[2] > _iso(store.now()))
         state = row[0] if fresh and row[0] in {"operational", "degraded", "unavailable"} else "unknown"
         return {"state": state, "checked_at": row[1] if row else None}
+
+    def entry_origins():
+        block = ((service.deployment.get("servers") or {}).get(server) or {}).get("xray") if service else None
+        if not block:
+            return None, None
+        host = block["host"]
+        return (f"https://{host}:{int(block['xhttp']['port'])}/", f"https://{host}:{int(block['reality']['port'])}/")
+
+    @router.get("/check")
+    def check_page(request: Request):
+        """The connection check: a page only a signed-in member gets, since it names the entry."""
+        try:
+            authenticated(request)
+        except HTTPException as exc:
+            return person_page(request, exc.status_code if exc.status_code in PAGE_TEXT else 403)
+        language = "en" if request.headers.get("Accept-Language", "").lower().startswith("en") else "ru"
+        words = catalog(language)
+        main, backup = entry_origins()
+        sources = " ".join(x.rstrip("/") for x in (main, backup) if x)
+        csp = ("default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; "
+               f"connect-src 'self' {sources}; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
+        attrs = f' data-main="{escape(main)}" data-backup="{escape(backup)}"' if main else ""
+        body = (f'<!doctype html><html lang="{language}"><meta charset="utf-8">'
+                '<meta name="viewport" content="width=device-width, initial-scale=1">'
+                f'<title>{escape(words["checkTitle"])}</title><link rel="stylesheet" href="/account/account.css">'
+                f'<main id="check" data-lang="{language}"{attrs}><h1>{escape(words["checkTitle"])}</h1>'
+                f'<p>{escape(words["checkIntro"])}</p><div class="actions">'
+                f'<button type="button" data-network="mobile">{escape(words["checkMobile"])}</button>'
+                f'<button type="button" data-network="home">{escape(words["checkHome"])}</button></div>'
+                f'<p id="result" aria-live="polite"></p>'
+                f'<a class="action" href="/account/">{escape(words["back"])}</a></main>'
+                '<script src="/account/check.js"></script></html>')
+        return HTMLResponse(body, headers={"Content-Security-Policy": csp})
+
+    @router.post("/check")
+    def check_result(request: Request, payload: dict):
+        """Store one check (no address is kept) and tell the member what it means."""
+        member = authenticated(request)
+        if limits:
+            with limiter_lock:
+                ok, retry = limiter.allow("check", member, 6)
+            if not ok:
+                return JSONResponse({"code": "RATE_LIMITED"}, status_code=429, headers={"Retry-After": str(retry)})
+        network = payload.get("network")
+        if network not in {"mobile", "home", "unknown"}:
+            error(422, "invalid_network")
+        flags = {}
+        for key in ("main_ok", "backup_ok"):
+            value = payload.get(key)
+            if value not in (True, False, None):
+                error(422, "invalid_result")
+            flags[key] = None if value is None else int(value)
+        exits = (store.config.get("access") or {}).get("exit_addresses") or []
+        via_exit = client_address(request) in exits
+        with store.db:
+            store.db.execute("INSERT INTO reachability_checks(id,member_id,server_id,created_at,via_exit,main_ok,"
+                             "backup_ok,network) VALUES (?,?,?,?,?,?,?,?)",
+                             (str(uuid4()), member, server, _iso(store.now()), int(via_exit), flags["main_ok"],
+                              flags["backup_ok"], network))
+        if via_exit:
+            verdict = "viaExit"
+        elif flags["main_ok"] is None and flags["backup_ok"] is None:
+            verdict = "unknown"
+        elif flags["main_ok"] or flags["backup_ok"]:
+            verdict = "reachable"
+        else:
+            verdict = "unreachable"
+        return {"verdict": verdict}
 
     @router.delete("/session")
     def logout(request: Request, everywhere: bool = False):

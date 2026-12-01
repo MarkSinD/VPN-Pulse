@@ -21,7 +21,7 @@ from __future__ import annotations
 import argparse
 import sys
 
-from vpnpulse.cli import access, account, backup, bot, collector, demo, doctor, init, note, probe, run, serve, server
+from vpnpulse.cli import access, account, backup, bot, collector, demo, doctor, init, note, ops, probe, run, serve, server
 from vpnpulse.cli.common import CliError, Output
 
 
@@ -51,6 +51,7 @@ def build_parser() -> argparse.ArgumentParser:
     backup.add_parsers(commands, parents)
     access.add_parser(commands, parents)
     account.add_parser(commands, parents)
+    ops.add_parser(commands, parents)
     return parser
 
 

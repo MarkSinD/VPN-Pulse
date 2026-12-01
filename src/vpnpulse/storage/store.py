@@ -2157,5 +2157,9 @@ class SqliteStore:
                 "DELETE FROM vpn_peer_usage_daily WHERE day < ?",
                 ((now.astimezone(UTC).date() - timedelta(days=90)).isoformat(),),
             ).rowcount
+            # Members' connection checks feed alerts and the journal; a month is enough for both.
+            counts["reachability_checks"] = self.db.execute(
+                "DELETE FROM reachability_checks WHERE created_at < ?", (_iso(now - timedelta(days=30)),)
+            ).rowcount
         counts["analytics"] = self.analytics.delete_expired(now)
         return counts

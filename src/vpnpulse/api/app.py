@@ -292,7 +292,9 @@ def create_app(
             response = raw_problem(request, 403, "ORIGIN_REJECTED")
         else:
             response = await call_next(request)
-        response.headers.update(HEADERS)
+        # A page that names its own extra sources (the connection check) keeps its stricter-or-equal CSP.
+        response.headers.update({key: value for key, value in HEADERS.items()
+                                 if not (key == "Content-Security-Policy" and key in response.headers)})
         return response
 
     @app.exception_handler(ReadModelUnavailable)

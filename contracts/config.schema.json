@@ -137,6 +137,7 @@
         "browser_device_limit": { "type": "integer", "minimum": 1, "default": 3 },
         "browser_device_daily_limit": { "type": "integer", "minimum": 1, "description": "new devices per member in 24 hours, removed ones included; default twice browser_device_limit" },
         "feed_title": { "type": "string", "maxLength": 25, "description": "profile-title of the per-device subscription (default Connection)" },
+        "exit_addresses": { "type": "array", "maxItems": 16, "items": { "type": "string", "format": "ipv4" }, "description": "public addresses people leave from; a connection check that arrives from one of them came through the VPN" },
         "browser_account_origin": {
           "type": "string",
           "pattern": "^https://[A-Za-z0-9.-]{1,253}(:[0-9]{1,5})?/?$",
@@ -405,6 +406,18 @@
           "maximum": 86400,
           "description": "how long an administrator's notice about a degraded or unknown spell waits before it is sent; a spell that ends first is never announced"
         }
+      }
+    },
+    "ops": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "owner alerts (vpn-pulse ops check)",
+      "properties": {
+        "backup_stamp": { "type": "string", "description": "a file the nightly backup touches after it was sent" },
+        "backup_max_hours": { "type": "integer", "minimum": 1, "default": 26 },
+        "cert_days": { "type": "integer", "minimum": 1, "default": 30 },
+        "reachability_minutes": { "type": "integer", "minimum": 5, "default": 30 },
+        "reachability_members": { "type": "integer", "minimum": 1, "default": 2 }
       }
     },
     "retention": {

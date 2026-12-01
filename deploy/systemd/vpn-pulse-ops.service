@@ -1,0 +1,14 @@
+[Unit]
+Description=VPN Pulse owner alerts (entry unreachable for members, certificate, backup, address pool)
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=vpn-pulse
+Group=vpn-pulse
+Environment=VPN_PULSE_CONFIG=/etc/vpn-pulse/config.yaml
+WorkingDirectory=/var/lib/vpn-pulse
+ExecStart=/opt/vpn-pulse/current/venv/bin/vpn-pulse ops check
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/vpn-pulse

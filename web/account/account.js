@@ -114,7 +114,8 @@ async function refresh() {
       message.replaceChildren(a);
     }));
   }
-  view.append(el('h2', words.devices));
+  const check = el('a', words.checkLink); check.href = base + '/check'; check.className = 'action';
+  view.append(check, el('h2', words.devices));
   let pending = false;
   for (const d of devices.filter(x => !x.revoked_at)) {
     const card = el('article'); card.dataset.id = d.id;

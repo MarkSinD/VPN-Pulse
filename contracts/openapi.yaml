@@ -272,6 +272,48 @@ paths:
                   state: { type: string, enum: [operational, degraded, unavailable, unknown] }
                   checked_at: { type: [string, "null"], format: date-time }
         default: { $ref: "#/components/responses/Problem" }
+  /browser/check:
+    get:
+      operationId: readBrowserCheckPage
+      summary: The connection check page (only after sign-in, since it names the entry)
+      description: >-
+        HTML with the entry's two TLS origins in data attributes and a CSP whose connect-src admits
+        them; the public script /account/check.js names nothing. Without a session, a short neutral page.
+      security: [{ browserSession: [] }]
+      responses:
+        "200":
+          description: The check page
+          content:
+            text/html: { schema: { type: string } }
+        default: { $ref: "#/components/responses/Problem" }
+    post:
+      operationId: createBrowserCheck
+      summary: Record one connection check (no address is stored) and explain it
+      security: [{ browserSession: [] }]
+      parameters:
+        - { in: header, name: Origin, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [network]
+              properties:
+                network: { type: string, enum: [mobile, home, unknown] }
+                main_ok: { type: [boolean, "null"] }
+                backup_ok: { type: [boolean, "null"] }
+      responses:
+        "200":
+          description: What the check means
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [verdict]
+                properties:
+                  verdict: { type: string, enum: [viaExit, reachable, unreachable, unknown] }
+        default: { $ref: "#/components/responses/Problem" }
   /browser/devices/{device}/links/qr:
     get:
       operationId: readBrowserFeedQr

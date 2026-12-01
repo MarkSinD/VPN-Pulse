@@ -19,6 +19,9 @@ release is cut.
   remove cycles cannot empty the address pool; a ban is applied as soon as an unreachable VPN host is
   back, instead of after the retry pause.
 - The helper keeps the owner and group of a file it replaces.
+- Members can check the connection from their own network (account page served after sign-in; stores no
+  address); `vpn-pulse ops check` sends the owner alerts about unreachable entries, certificates, backups and
+  the address pool; `vpn-pulse journal` lists the blocking evidence. See [owner alerts](docs/operations/ops-alerts.md).
 - The account opens as a Telegram Mini App: the bot's `/start` reply has a button, the page signs in with
   Telegram's signed launch data (`POST /api/v1/browser/telegram`), shows a status word, help for both apps and
   «open in the browser» (one-time link) for saving files. The bot's link text now says 24 hours.

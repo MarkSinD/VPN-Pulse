@@ -57,11 +57,11 @@ def test_nothing_under_account_or_browser_api_names_the_service_without_a_sessio
         "/account", "/account/", "/account/index.html", "/account/account.js", "/account/account.css",
         "/account/missing.txt", "/account/strings/ru", BASE + "/strings/ru", BASE + "/strings/en",
         BASE + "/strings/xx", BASE + "/devices", f"{BASE}/devices/{device}/file", f"{BASE}/devices/{device}/links",
-        f"{BASE}/devices/{device}/links/qr", f"{BASE}/feed/{"A" * 43}", BASE + "/status",
+        f"{BASE}/devices/{device}/links/qr", f"{BASE}/feed/{"A" * 43}", BASE + "/status", BASE + "/check", "/account/check.js",
         f"{BASE}/operations/{operation}", BASE + "/unknown")]
     requests += [("POST", BASE + "/session"), ("POST", BASE + "/devices"),
                  ("POST", f"{BASE}/devices/{device}/profile"), ("POST", f"{BASE}/devices/{device}/links"), ("POST", BASE + "/handoff"),
-                 ("POST", BASE + "/telegram"),
+                 ("POST", BASE + "/telegram"), ("POST", BASE + "/check"),
                  ("DELETE", f"{BASE}/devices/{device}"),
                  ("DELETE", BASE + "/session")]
     checked = 0

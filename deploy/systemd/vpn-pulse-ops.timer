@@ -1,0 +1,9 @@
+[Unit]
+Description=Run the VPN Pulse owner checks every five minutes
+
+[Timer]
+OnBootSec=3min
+OnUnitActiveSec=5min
+
+[Install]
+WantedBy=timers.target
