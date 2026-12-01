@@ -15,12 +15,10 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Callable
 
+from vpnpulse.storage.store import _iso  # the storage's own format, so stored times compare as strings
+
 REPEAT = {"reachability": timedelta(hours=1), "cert": timedelta(days=1), "backup": timedelta(hours=6),
           "pool": timedelta(days=1)}
-
-
-def _iso(moment: datetime) -> str:
-    return moment.astimezone(timezone.utc).isoformat()
 
 
 def certificate_days_left(host: str, port: int, *, timeout: float = 10.0, now: datetime) -> float:
@@ -96,11 +94,11 @@ def check_reachability(db, server_id: str | None, *, now: datetime, minutes: int
 
 def telegram_sender(token_file: str, chat_id) -> Callable[[str], bool]:
     def send(text: str) -> bool:
-        token = Path(token_file).read_text(encoding="utf-8").strip()
-        body = json.dumps({"chat_id": chat_id, "text": text, "disable_notification": False}).encode()
-        request = urllib.request.Request(f"https://api.telegram.org/bot{token}/sendMessage", data=body,
-                                         headers={"Content-Type": "application/json"}, method="POST")
         try:
+            token = Path(token_file).read_text(encoding="utf-8").strip()
+            body = json.dumps({"chat_id": chat_id, "text": text, "disable_notification": False}).encode()
+            request = urllib.request.Request(f"https://api.telegram.org/bot{token}/sendMessage", data=body,
+                                             headers={"Content-Type": "application/json"}, method="POST")
             with urllib.request.urlopen(request, timeout=15) as response:
                 return bool(json.loads(response.read() or b"{}").get("ok"))
         except (OSError, ValueError):
@@ -142,7 +140,7 @@ def journal(db, server_id: str | None, *, now: datetime, days: int = 14) -> list
                 current = {"kind": "probe_failure", "from": observed, "to": observed, "errors": set()}
             current["to"] = observed
             current["errors"].add(error or "UNKNOWN")
-        elif current is not None:
+        elif result == "success" and current is not None:  # a skipped run (not_run) does not end a failure
             events.append({**current, "errors": sorted(current["errors"])})
             current = None
     if current is not None:

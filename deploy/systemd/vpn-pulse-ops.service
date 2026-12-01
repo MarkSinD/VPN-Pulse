@@ -1,6 +1,8 @@
 [Unit]
 Description=VPN Pulse owner alerts (entry unreachable for members, certificate, backup, address pool)
+Documentation=https://github.com/MarkSinD/VPN-Pulse
 After=network-online.target
+Wants=network-online.target
 
 [Service]
 Type=oneshot
@@ -9,6 +11,18 @@ Group=vpn-pulse
 Environment=VPN_PULSE_CONFIG=/etc/vpn-pulse/config.yaml
 WorkingDirectory=/var/lib/vpn-pulse
 ExecStart=/opt/vpn-pulse/current/venv/bin/vpn-pulse ops check
-NoNewPrivileges=true
+
+# the same confinement as the API: the data directory, the configuration and nothing else
+NoNewPrivileges=yes
 ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictRealtime=yes
 ReadWritePaths=/var/lib/vpn-pulse
+ReadOnlyPaths=/etc/vpn-pulse

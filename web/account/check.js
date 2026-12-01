@@ -1,6 +1,4 @@
 'use strict';
-// The connection check. The page itself (served only after sign-in) carries the two addresses; this
-// public script names nothing. A reachable port answers an opaque request; a blocked one fails.
 const page = document.querySelector('#check');
 const result = document.querySelector('#result');
 const base = '/api/v1/browser';

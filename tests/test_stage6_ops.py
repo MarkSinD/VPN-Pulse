@@ -54,7 +54,7 @@ def test_two_members_failing_from_their_own_networks_raise_one_alert(checked):
     client.post(BASE + "/check", json={"network": "mobile", "main_ok": False, "backup_ok": False})
     assert ops.check_reachability(db, "s1", now=now) == []  # one person is not enough
     other = service.store.record_membership(Identity(2, "member"), "active", source="admin_import", now=now)
-    db.execute("INSERT INTO reachability_checks VALUES ('x',?, 's1', ?, 0, 0, 0, 'home')", (other, now.isoformat()))
+    db.execute("INSERT INTO reachability_checks VALUES ('x',?, 's1', ?, 0, 0, 0, 'home')", (other, ops._iso(now)))
     db.commit()
     alerts = ops.check_reachability(db, "s1", now=now)
     assert len(alerts) == 1 and alerts[0][0] == "reachability" and "2 members" in alerts[0][1]
@@ -114,7 +114,7 @@ def test_old_checks_are_swept(checked):
     now = service.store.now()
     client.post(BASE + "/check", json={"network": "home", "main_ok": True, "backup_ok": True})
     db.execute("INSERT INTO reachability_checks VALUES ('old',?, 's1', ?, 0, 0, 0, 'home')",
-               (member, (now - timedelta(days=31)).isoformat().replace("+00:00", "Z")))
+               (member, ops._iso(now - timedelta(days=31))))
     db.commit()
     assert service.store.sweep(now)["reachability_checks"] == 1
     assert db.execute("SELECT count(*) FROM reachability_checks").fetchone()[0] == 1
