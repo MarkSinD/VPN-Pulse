@@ -33,6 +33,7 @@
   "account.selected": "Link selected, copy it",
   "account.copied": "Copied",
   "account.limit": "Device limit reached.",
+  "account.logoutAll": "Sign out everywhere",
   "account.logout": "Sign out",
   "account.name": "Device name",
   "account.needLink": "Open the personal link from the owner.",

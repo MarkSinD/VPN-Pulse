@@ -25,7 +25,7 @@ def prepared(tmp_path: Path) -> tuple[Path, Path]:
 
 
 def make_backup(config: Path, destination: Path, *extra: str) -> Path:
-    code, sink = run_cli("backup", "--config", config, "--to", destination, *extra)
+    code, sink = run_cli("backup", "--config", config, "--to", destination, "--unencrypted", *extra)
     assert code == 0, sink.text
     archives = list(destination.glob("vpn-pulse-backup-*.tar"))
     assert len(archives) == 1
@@ -55,7 +55,7 @@ def test_backup_json_and_keep_remove_oldest(tmp_path, monkeypatch):
         def now(cls, tz=None): return next(moments)
     monkeypatch.setattr(module, "datetime", Clock)
     for _ in range(3):
-        code, sink = run_cli("backup", "--config", config, "--to", destination, "--keep", "2", "--json")
+        code, sink = run_cli("backup", "--config", config, "--to", destination, "--keep", "2", "--json", "--unencrypted")
         assert code == 0 and json.loads(sink.lines[0])["schema_version"] > 0
     assert len(list(destination.glob("*.tar"))) == 2
 
@@ -150,3 +150,11 @@ def test_in_place_restore_requires_yes_and_makes_backups(tmp_path):
     assert code == 0 and "start the services" in sink.text
     assert sqlite3.connect(db).execute("select count(*) from servers").fetchone()[0] == original
     assert list(db.parent.glob(db.name + ".bak-*"))
+
+
+def test_backup_refuses_a_plain_archive_unless_asked(tmp_path):
+    """M-07 С3: the archive holds every secret of the site."""
+    config, _ = prepared(tmp_path)
+    code, sink = run_cli("backup", "--config", config, "--to", tmp_path / "out")
+    assert code != 0 and "--encrypt-to" in sink.text
+    assert not (tmp_path / "out").exists() or not list((tmp_path / "out").iterdir())

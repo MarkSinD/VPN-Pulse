@@ -16,7 +16,7 @@ class BrowserAccess:
         with self.db:
             self.db.execute("INSERT INTO invitations(id,member_id,token_hash,created_at,expires_at) "
                             "VALUES (?,?,?,?,?)", (invitation, member, _sha(token), _iso(now),
-                                                   _iso(now + timedelta(days=7))))
+                                                   _iso(now + timedelta(hours=24))))
         return invitation, token
 
     def invited(self, token):
@@ -55,7 +55,7 @@ class BrowserAccess:
             self.db.execute("""INSERT INTO web_sessions(id_hash,role,telegram_user_hash,created_at,expires_at,
                 last_membership_check_at,member_id,auth_method) SELECT ?,'member',telegram_user_hash,?,?,?,id,
                 'invitation' FROM members WHERE id=?""",
-                (_sha(session), _iso(now), _iso(now + timedelta(days=90)), _iso(now), member))
+                (_sha(session), _iso(now), _iso(now + timedelta(days=30)), _iso(now), member))
         return session
 
     def session_member(self, token):

@@ -5,6 +5,8 @@ const message = document.querySelector('#message');
 let lang = navigator.language.startsWith('en') ? 'en' : 'ru';
 let words, timer;
 let token = location.hash.slice(1);
+// Keep the secret in memory only: out of the address bar, history and synced tabs at once.
+if (token) history.replaceState(null, '', location.pathname);
 const say = key => { message.textContent = words[key] || words.error; };
 // Older browsers lack crypto.randomUUID; build a version 4 UUID from getRandomValues instead.
 function requestId() {
@@ -58,7 +60,6 @@ function login() {
   // The link works once and an in-app browser often cannot save the file.
   if (token) view.append(el('p', words.browser));
   if (token) view.append(action('enter', async () => {
-    history.replaceState(null, '', location.pathname);
     await api('/session', 'POST', {token});
     token = '';
     await loadWords();
@@ -165,7 +166,8 @@ async function refresh() {
     help.append(links);
   }
   for (const os of ['android','iphone','windows']) help.append(el('p', words[os]));
-  view.append(help, action('logout', async () => { await api('/session', 'DELETE'); await loadWords(); login(); }));
+  view.append(help, action('logout', async () => { await api('/session', 'DELETE'); await loadWords(); login(); }),
+              action('logoutAll', async () => { await api('/session?everywhere=true', 'DELETE'); await loadWords(); login(); }));
   if (pending) timer = setTimeout(() => refresh().catch(failure), 5000);
 }
 async function start() {

@@ -21,6 +21,7 @@ from vpnpulse.browser_access import BrowserAccess
 from vpnpulse.browser_issuing import BrowserIssuer
 from vpnpulse.profile_service import ProfileServiceError
 from vpnpulse.xray_issuing import XrayIssuer
+from vpnpulse.storage.store import _iso
 
 PREFIX = "/api/v1/browser"
 COOKIE = "account_session"
@@ -146,6 +147,13 @@ def browser_routes(store, membership, service, limits):
         member = access.session_member(token)
         if not member:
             error(401, "session_expired")
+        if online and limits:
+            # Each online check asks Telegram with the bot's token and may wait for the VPN host:
+            # one member gets a budget so they cannot starve the bot or the API threads.
+            with limiter_lock:
+                ok, retry = limiter.allow("member-online", member, 30)
+            if not ok:
+                raise HTTPException(429, detail={"code": "RATE_LIMITED"}, headers={"Retry-After": str(retry)})
         if not (entitled(member) if online else allowed(member)):
             error(403, "access_denied")
         if not access.session_member(token):
@@ -179,12 +187,19 @@ def browser_routes(store, membership, service, limits):
         if not session:
             error(403, "invitation_unavailable")
         response = Response(status_code=204)
-        response.set_cookie(COOKIE, session, max_age=90*86400, secure=True, httponly=True, samesite="lax", path=PREFIX)
+        response.set_cookie(COOKIE, session, max_age=30*86400, secure=True, httponly=True, samesite="lax", path=PREFIX)
         return response
 
     @router.delete("/session")
-    def logout(request: Request):
-        store.revoke_session(request.cookies.get(COOKIE))
+    def logout(request: Request, everywhere: bool = False):
+        token = request.cookies.get(COOKIE)
+        member = access.session_member(token or "") if everywhere else None
+        if member:
+            # A stolen cookie can be closed by the member: every browser session of theirs ends.
+            with store.db:
+                store.db.execute("UPDATE web_sessions SET revoked_at=? WHERE member_id=? AND auth_method='invitation' "
+                                 "AND revoked_at IS NULL", (_iso(store.now()), member))
+        store.revoke_session(token)
         response = Response(status_code=204)
         response.delete_cookie(COOKIE, path=PREFIX, secure=True, httponly=True, samesite="lax")
         return response

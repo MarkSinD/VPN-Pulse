@@ -19,6 +19,12 @@ release is cut.
   remove cycles cannot empty the address pool; a ban is applied as soon as an unreachable VPN host is
   back, instead of after the retry pause.
 - The helper keeps the owner and group of a file it replaces.
+- Entry probe (`deploy/probe-entry`, [docs](docs/probes/entry.md)): AWG, XHTTP and Reality of one entry must each
+  answer from the exit address; reported as an abroad probe.
+- Security (M-07, rest): `vpn-pulse backup` refuses a plain archive unless `--encrypt-to PUBKEY` (gpg) or
+  `--unencrypted`; one-time links live 24 hours and leave the address bar at once; browser sessions last 30 days
+  and «sign out everywhere» closes all of a member's sessions; the helper never gives a new peer an address
+  another peer has; online account calls have a per-member budget.
 
 - Added a browser account with single-use invitation login, encrypted per-device AWG attachments, and independent removal recovery. See [Browser issuance](docs/browser-issuing.md).
 - Browser account: removal after a leave or ban reaches every device without an attempt limit; a return

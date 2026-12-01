@@ -24,6 +24,10 @@ def add_parsers(commands, parents) -> None:
     backup.add_argument("--to", type=Path, default=None, help="archive directory (default: backups next to the database)")
     backup.add_argument("--keep", type=int, default=5, help="number of newest archives to keep (default: 5)")
     backup.add_argument("--json", action="store_true")
+    backup.add_argument("--encrypt-to", type=Path, default=None, metavar="PUBKEY",
+                        help="OpenPGP public key file; the archive is written as .tar.gpg (gpg required)")
+    backup.add_argument("--unencrypted", action="store_true",
+                        help="write a plain .tar although it holds the database and every secret")
     backup.set_defaults(handler=command_backup)
     restore = commands.add_parser("restore", parents=parents, help="verify and restore a backup archive")
     restore.add_argument("archive", type=Path)
@@ -89,6 +93,14 @@ def _artifact_root(config_path: Path) -> Path | None:
 def command_backup(args: argparse.Namespace, out: Output) -> int:
     if args.keep < 1:
         raise CliError("--keep must be at least 1")
+    # The archive holds the database, the artifact key, the identity key and the bot token: whoever
+    # gets it gets every member's profile. Encrypt it to a key that lives off the host.
+    encrypt_to = getattr(args, "encrypt_to", None)
+    if encrypt_to is None and not getattr(args, "unencrypted", False):
+        raise CliError("the backup holds every secret of the site: pass --encrypt-to PUBKEY.asc "
+                       "(a key kept off this host), or --unencrypted to write a plain archive anyway")
+    if encrypt_to is not None and (not encrypt_to.is_file() or shutil.which("gpg") is None):
+        raise CliError("--encrypt-to needs a readable public key file and gpg")
     config_path = config_path_of(args)
     config = load_public_config(config_path)
     assert config_path is not None
@@ -143,12 +155,27 @@ def command_backup(args: argparse.Namespace, out: Output) -> int:
             for path in sorted(stage.rglob("*")):
                 tar.add(path, arcname=path.relative_to(stage).as_posix(), recursive=False)
     os.chmod(archive, 0o600)
-    archives = sorted(destination.glob("vpn-pulse-backup-*.tar"), key=lambda p: p.stat().st_mtime, reverse=True)
+    if encrypt_to is not None:
+        import subprocess
+        sealed = archive.with_name(archive.name + ".gpg")
+        with tempfile.TemporaryDirectory(prefix="vpn-pulse-gpg-") as home:
+            result = subprocess.run(["gpg", "--homedir", home, "--batch", "--yes", "--trust-model", "always",
+                                     "--recipient-file", str(encrypt_to), "--output", str(sealed),
+                                     "--encrypt", str(archive)], capture_output=True, text=True, timeout=120)
+        archive.unlink()
+        if result.returncode != 0:
+            sealed.unlink(missing_ok=True)
+            raise CliError("gpg could not encrypt the backup; nothing was kept")
+        os.chmod(sealed, 0o600)
+        archive = sealed
+    archives = sorted(list(destination.glob("vpn-pulse-backup-*.tar")) + list(destination.glob("vpn-pulse-backup-*.tar.gpg")),
+                      key=lambda p: p.stat().st_mtime, reverse=True)
     removed = []
     for old in archives[args.keep:]:
         old.unlink()
         removed.append(str(old))
-    payload = {"archive": str(archive), "size": archive.stat().st_size, "schema_version": schema_version, "copy_command": f"scp <host>:{archive} .", "removed": removed}
+    payload = {"archive": str(archive), "size": archive.stat().st_size, "schema_version": schema_version,
+               "encrypted": encrypt_to is not None, "copy_command": f"scp <host>:{archive} .", "removed": removed}
     if args.json:
         out.json(payload)
     else:
@@ -157,6 +184,10 @@ def command_backup(args: argparse.Namespace, out: Output) -> int:
         for old in removed:
             out.line(f"removed old backup: {old}")
         out.line(f"copy it off the host when needed: {payload['copy_command']}")
+        if encrypt_to is not None:
+            out.line("encrypted: decrypt it with the private key before `vpn-pulse restore`")
+        else:
+            out.line("warning: this archive is not encrypted and holds every secret of the site")
     return 0
 
 

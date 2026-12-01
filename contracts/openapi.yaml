@@ -44,10 +44,11 @@ paths:
         default: { $ref: "#/components/responses/Problem" }
     delete:
       operationId: closeBrowserSession
-      summary: Revoke this browser session
+      summary: Revoke this browser session, or all of the member's sessions with everywhere=true
       security: [{ browserSession: [] }]
       parameters:
         - { in: header, name: Origin, required: true, schema: { type: string } }
+        - { in: query, name: everywhere, required: false, schema: { type: boolean, default: false } }
       responses:
         "204":
           description: Revoke this browser session

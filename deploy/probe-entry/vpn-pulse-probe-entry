@@ -1,0 +1,174 @@
+#!/usr/bin/env python3
+"""Entry probe: reach the VPN entry through every transport and expect the EXIT address back.
+
+Runs as root on a host outside Russia (systemd timer). For one target server it checks
+  handshake - AmneziaWG: a probe peer in a network namespace whose only route is the tunnel,
+              DNS through the server's resolver, an HTTPS echo;
+  https     - VLESS over XHTTP/TLS through a local Xray client and SOCKS;
+  tcp       - VLESS over Reality, the same way.
+Each check passes only when the echo answers with the expected exit address: a dead entry, a
+dead Xray, a dead tunnel to the exit or traffic leaving from the entry address all fail.
+Results go to the VPN Pulse probe API as an "abroad" report. Nothing here prints addresses or keys.
+Usage: vpn-pulse-probe-entry [--dry-run] | enroll CODE
+"""
+from __future__ import annotations
+
+import ipaddress
+import json
+import os
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.request
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+
+VERSION = "entry-1"
+DEFAULT_CONFIG = "/etc/vpn-pulse-probe-entry/config.json"
+NETNS = "vpprobe-entry"
+IFACE = "awgprobe"
+STEP_TIMEOUT = 20
+
+
+def run(command, **kwargs):
+    return subprocess.run(command, capture_output=True, text=True, timeout=kwargs.pop("timeout", STEP_TIMEOUT),
+                          check=False, **kwargs)
+
+
+def free_port() -> int:
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+def classify(answer: str, expected: str, entry: str) -> str | None:
+    """None when the echo is the exit address, otherwise an error code."""
+    answer = answer.strip()
+    try:
+        ipaddress.ip_address(answer)
+    except ValueError:
+        return "NO_ANSWER"
+    if answer == expected:
+        return None
+    return "LEFT_FROM_ENTRY" if answer == entry else "WRONG_EXIT"
+
+
+def check_awg(config: dict) -> tuple[str | None, int]:
+    awg = config["awg"]
+    started = time.monotonic()
+    run(["ip", "netns", "add", NETNS])  # kept between rounds; exists after the first one
+    Path(f"/etc/netns/{NETNS}").mkdir(parents=True, exist_ok=True)
+    Path(f"/etc/netns/{NETNS}/resolv.conf").write_text(f"nameserver {awg['dns']}\n", encoding="utf-8")
+    run(["ip", "-n", NETNS, "link", "del", IFACE])
+    try:
+        # Created in the main namespace so its UDP socket keeps the host's route to the entry,
+        # then moved: inside the namespace the tunnel is the only way out.
+        if run([config["awg_go"], IFACE]).returncode != 0:
+            return "TUNNEL_SETUP_FAILED", 0
+        time.sleep(1)
+        if run([config["awg_bin"], "setconf", IFACE, awg["setconf"]]).returncode != 0:
+            return "TUNNEL_SETUP_FAILED", 0
+        for step in (["ip", "link", "set", IFACE, "netns", NETNS],
+                     ["ip", "-n", NETNS, "addr", "add", awg["address"], "dev", IFACE],
+                     ["ip", "-n", NETNS, "link", "set", IFACE, "mtu", "1280", "up"],
+                     ["ip", "-n", NETNS, "route", "add", "default", "dev", IFACE]):
+            if run(step).returncode != 0:
+                return "TUNNEL_SETUP_FAILED", 0
+        answer = run(["ip", "netns", "exec", NETNS, "curl", "-4", "-sS", "--max-time", "15", config["echo_url"]])
+        return classify(answer.stdout, config["expected_exit_ip"], config["entry_ip"]), int((time.monotonic() - started) * 1000)
+    finally:
+        run(["ip", "-n", NETNS, "link", "del", IFACE])
+        run(["ip", "link", "del", IFACE])
+
+
+def check_xray(config: dict, profile: str) -> tuple[str | None, int]:
+    started = time.monotonic()
+    port = free_port()
+    client = json.loads(Path(config["xray"][profile]).read_text(encoding="utf-8"))
+    client["inbounds"] = [{"tag": "probe-socks", "listen": "127.0.0.1", "port": port, "protocol": "socks",
+                           "settings": {"auth": "noauth", "udp": False}}]
+    workdir = tempfile.mkdtemp(prefix="vpn-pulse-probe-")
+    os.chmod(workdir, 0o700)
+    path = Path(workdir) / "client.json"
+    path.write_text(json.dumps(client), encoding="utf-8")
+    process = subprocess.Popen([config["xray_bin"], "run", "-config", str(path)],
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            with socket.socket() as sock:
+                if sock.connect_ex(("127.0.0.1", port)) == 0:
+                    break
+            time.sleep(0.2)
+        else:
+            return "CLIENT_START_FAILED", 0
+        answer = run(["curl", "-4", "-sS", "--max-time", "15", "--proxy", f"socks5h://127.0.0.1:{port}",
+                      config["echo_url"]])
+        return classify(answer.stdout, config["expected_exit_ip"], config["entry_ip"]), int((time.monotonic() - started) * 1000)
+    finally:
+        process.terminate()
+        try:
+            process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            process.kill()
+        shutil.rmtree(workdir, ignore_errors=True)
+
+
+CHECKS = (("handshake", "AWG", lambda c: check_awg(c)),
+          ("https", "XHTTP", lambda c: check_xray(c, "main")),
+          ("tcp", "REALITY", lambda c: check_xray(c, "backup")))
+
+
+def results(config: dict, checks=CHECKS) -> list[dict]:
+    out = []
+    for check, name, function in checks:
+        try:
+            error, duration = function(config)
+        except Exception as exc:  # one broken check must not hide the others
+            error, duration = f"CHECK_CRASHED_{type(exc).__name__}"[:60], 0
+        out.append({"target_id": config["target"], "check": check, "result": "success" if error is None else "failure",
+                    "duration_ms": min(duration, 120000), "not_run_reason": None,
+                    "error_code": None if error is None else f"{name}_{error}"})
+    return out
+
+
+def post(config: dict, path: str, payload: dict, token: str | None = None) -> dict:
+    headers = {"Content-Type": "application/json", **({"Authorization": f"Bearer {token}"} if token else {})}
+    request = urllib.request.Request(config["api_url"].rstrip("/") + path, data=json.dumps(payload).encode(),
+                                     headers=headers, method="POST")
+    with urllib.request.urlopen(request, timeout=20) as response:
+        return json.loads(response.read() or b"{}")
+
+
+def main() -> int:
+    config = json.loads(Path(os.environ.get("VPN_PULSE_PROBE_ENTRY_CONFIG", DEFAULT_CONFIG)).read_text(encoding="utf-8"))
+    if sys.argv[1:2] == ["enroll"] and len(sys.argv) == 3:
+        answer = post(config, "/api/v1/probe/enroll", {"code": sys.argv[2], "agent_version": VERSION, "schema_version": 1})
+        token = Path(config["token_file"])
+        token.write_text(answer["token"] + "\n", encoding="utf-8")
+        os.chmod(token, 0o600)
+        print("enrolled")
+        return 0
+    found = results(config)
+    print(" ".join(f"{item['check']}={item['result']}" + (f"({item['error_code']})" if item["error_code"] else "")
+                   for item in found))
+    if sys.argv[1:2] == ["--dry-run"]:
+        return 0
+    report = {"report_id": str(uuid.uuid4()), "schema_version": 1, "agent_version": VERSION,
+              "observed_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+              "network": {"type": "abroad", "ip_family": "ipv4", "route_verified": True}, "results": found}
+    try:
+        post(config, "/api/v1/probe/reports", report, Path(config["token_file"]).read_text(encoding="utf-8").strip())
+    except (OSError, ValueError, urllib.error.URLError) as exc:
+        print(f"report not sent: {type(exc).__name__}", file=sys.stderr)
+        return 1
+    return 0 if all(item["result"] == "success" for item in found) else 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

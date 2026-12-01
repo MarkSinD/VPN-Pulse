@@ -80,7 +80,7 @@ def test_native_download_is_stable_and_secrets_stay_out_of_sqlite_and_logs(env, 
     db, service, member, access, _, remote = env
     client = client_for(service)
     invite, cookie = login(client, access, member)
-    assert all(x in cookie.lower() for x in ("httponly", "secure", "samesite=lax", "max-age=7776000"))
+    assert all(x in cookie.lower() for x in ("httponly", "secure", "samesite=lax", "max-age=2592000"))
     ids, files = [], []
     for i in range(2):
         device = client.post(BASE+"/devices", json={"name": f"Device {i}"}).json()["id"]
@@ -475,3 +475,29 @@ def test_ban_is_applied_as_soon_as_the_node_is_back(env):
     issuer.recover()
     assert remote.peers == set()
     assert db.execute("SELECT error_code FROM profile_operations WHERE operation='revoke'").fetchone()[0] != "MEMBER_RETURNED"
+
+
+def test_links_live_a_day_sessions_a_month_and_everywhere_closes_all(env):
+    """M-07 Н1/Н2."""
+    db, service, member, access, issuer, remote = env
+    _, token = access.invitation(member)
+    created, expires = db.execute("SELECT created_at,expires_at FROM invitations").fetchone()
+    from datetime import datetime
+    assert datetime.fromisoformat(expires) - datetime.fromisoformat(created) == timedelta(hours=24)
+    first, second = client_for(service), client_for(service)
+    _, cookie = login(first, access, member)
+    login(second, access, member)
+    assert "Max-Age=2592000" in cookie
+    assert first.delete(BASE + "/session?everywhere=true").status_code == 204
+    assert second.get(BASE + "/devices").status_code == 401
+    assert db.execute("SELECT count(*) FROM web_sessions WHERE revoked_at IS NULL").fetchone()[0] == 0
+
+
+def test_online_calls_have_a_per_member_budget(env):
+    """M-07 Н4: each online check asks Telegram; one member cannot spend the bot's limit."""
+    db, service, member, access, issuer, remote = env
+    client = client_for(service, limits=True)
+    login(client, access, member)
+    device = access.add_device(member, "phone")
+    codes = [client.get(f"{BASE}/devices/{device}/file").status_code for _ in range(31)]
+    assert codes[:30] == [404] * 30 and codes[30] == 429

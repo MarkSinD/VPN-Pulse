@@ -809,6 +809,12 @@ def execute(request: dict[str, Any], config: dict[str, Any]) -> dict[str, Any]:
         subnet = ipaddress.ip_network(config["managed_subnet"])
         if ipaddress.ip_interface(request["allowed_ip"]).ip not in subnet:
             raise ProvisionerError("address outside managed subnet")
+    if operation == "issue":
+        wanted = ipaddress.ip_network(str(request["allowed_ip"]))
+        # WireGuard silently moves an address to the newest peer: the old one would lose its link.
+        if any(peer.public_key != request["public_key"] and any(
+                ipaddress.ip_network(str(item), strict=False) == wanted for item in peer.allowed_ips) for peer in peers):
+            raise ProvisionerError("address already used by another peer")
     fp = fingerprint(request["public_key"])
     if request.get("dry_run") is True or config.get("writes_enabled") is not True:
         return {"ok": True, "dry_run": True, "operation": operation, "fingerprint": fp,

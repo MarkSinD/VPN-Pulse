@@ -373,3 +373,17 @@ def test_xray_requests_are_validated_and_need_the_block(tmp_path):
     # A client id that already belongs to another (non-VPN Pulse) client is refused.
     with pytest.raises(ProvisionerError, match="already used"):
         execute({**request, "client_id": "00000000-0000-4000-8000-000000000001"}, cfg)
+
+
+def test_issue_refuses_an_address_another_peer_already_has(tmp_path):
+    """M-07 Н3: WireGuard would silently move the address and cut the old peer off."""
+    config = tmp_path / "awg0.conf"
+    other = "A" * 42 + "A="
+    lines = ["[Interface]", "PrivateKey = x", "ListenPort = 1", "", "[Peer]", "PublicKey = " + other,
+             "AllowedIPs = 10.8.1.5/32", ""]
+    config.write_text("\n".join(lines), encoding="utf-8")
+    cfg = {"kind": "awg-host", "persistent_config": str(config), "writes_enabled": False, "managed_subnet": "10.8.1.0/24"}
+    request = {"operation": "issue", "public_key": "B" * 42 + "A=", "allowed_ip": "10.8.1.5/32", "idempotency_key": "k1"}
+    with pytest.raises(ProvisionerError, match="already used"):
+        execute(request, cfg)
+    assert execute({**request, "allowed_ip": "10.8.1.6/32"}, cfg)["dry_run"] is True

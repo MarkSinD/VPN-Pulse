@@ -33,6 +33,7 @@
   "account.selected": "Ссылка выделена — скопируйте её",
   "account.copied": "Скопировано",
   "account.limit": "Достигнут лимит устройств.",
+  "account.logoutAll": "Выйти на всех устройствах",
   "account.logout": "Выйти",
   "account.name": "Название устройства",
   "account.needLink": "Откройте личную ссылку от владельца.",
