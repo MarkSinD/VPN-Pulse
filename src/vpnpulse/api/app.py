@@ -209,7 +209,7 @@ def create_app(
     directory = AdminDirectoryRepository(store.db, cursor_secret=store.pepper or bot_token, now=now)
     directory_engine = ((config or {}).get("access") or {}).get("admin_directory_engine", "sql_v2")
     from vpnpulse.api.browser import HEADERS, PREFIX, browser_routes
-    browser, lifespan = browser_routes(store, membership, profile_service, limits)
+    browser, lifespan = browser_routes(store, membership, profile_service, limits, bot_token=bot_token)
     # No interactive documentation on the public origin; contracts/openapi.yaml is the contract.
     app = FastAPI(title="VPN Pulse API", version=API_VERSION, lifespan=lifespan,
                   docs_url=None, redoc_url=None, openapi_url=None)

@@ -172,9 +172,12 @@ def run_bot(start_handler, text="/start", chat_type="private", send_ok=True, und
     return sent
 
 
-def test_the_bot_sends_the_link_without_a_preview_and_never_the_mini_app_button():
+def test_the_bot_sends_the_link_without_a_preview_and_a_button_without_the_secret():
     sent = run_bot(lambda message: ORIGIN + "/account/#secret")
-    assert len(sent) == 1 and "secret" in sent[0]["text"] and "reply_markup" not in sent[0]
+    assert len(sent) == 1 and "secret" in sent[0]["text"]
+    # The button opens the same account inside Telegram, which signs who opened it: no secret in it.
+    button = sent[0]["reply_markup"]["inline_keyboard"][0][0]
+    assert button["web_app"] == {"url": ORIGIN + "/account/"} and "secret" not in str(sent[0]["reply_markup"])
     assert sent[0]["link_preview_options"] == {"is_disabled": True} and sent[0]["protect_content"] is True
 
 

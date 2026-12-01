@@ -74,12 +74,13 @@ class BotInvitations:
             return None
         with self.db:
             self.db.execute("BEGIN IMMEDIATE")
-            recent = self.db.execute("SELECT count(*) FROM invitations WHERE member_id=? AND created_at>?",
+            recent = self.db.execute("SELECT count(*) FROM invitations WHERE member_id=? AND source IS NULL "
+                                     "AND created_at>?",
                                      (member, _iso(now - timedelta(hours=24)))).fetchone()[0]
             if recent >= DAILY_LINKS:
                 return None
             self.db.execute("UPDATE invitations SET revoked_at=? WHERE member_id=? AND used_at IS NULL "
-                            "AND revoked_at IS NULL", (_iso(now), member))
+                            "AND revoked_at IS NULL AND source IS NULL", (_iso(now), member))
             _, token = self.access.invitation(member)
         return f"{self.origin}/account/#{token}"
 

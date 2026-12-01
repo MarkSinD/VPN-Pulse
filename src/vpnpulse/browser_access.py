@@ -19,6 +19,24 @@ class BrowserAccess:
                                                    _iso(now + timedelta(hours=24))))
         return invitation, token
 
+    def handoff(self, member, limit=5):
+        """A one-time link for the phone's browser, counted apart from the bot's links; None over the limit."""
+        token, invitation = secrets.token_urlsafe(32), str(uuid4())
+        now = self.store.now()
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            recent = self.db.execute("SELECT count(*) FROM invitations WHERE member_id=? AND source='handoff' "
+                                     "AND created_at>?", (member, _iso(now - timedelta(hours=24)))).fetchone()[0]
+            if recent >= limit:
+                return None
+            # Only the newest handoff link works; the bot's link is left alone.
+            self.db.execute("UPDATE invitations SET revoked_at=? WHERE member_id=? AND source='handoff' "
+                            "AND used_at IS NULL AND revoked_at IS NULL", (_iso(now), member))
+            self.db.execute("INSERT INTO invitations(id,member_id,token_hash,created_at,expires_at,source) "
+                            "VALUES (?,?,?,?,?,'handoff')", (invitation, member, _sha(token), _iso(now),
+                                                             _iso(now + timedelta(hours=24))))
+        return token
+
     def invited(self, token):
         row = self.db.execute("SELECT member_id FROM invitations WHERE token_hash=? AND used_at IS NULL "
                               "AND revoked_at IS NULL AND expires_at>?", (_sha(token), _iso(self.store.now()))).fetchone()
@@ -52,6 +70,23 @@ class BrowserAccess:
                 (_iso(now), _sha(token), member, _iso(now))).rowcount
             if not changed:
                 return None
+            self.db.execute("""INSERT INTO web_sessions(id_hash,role,telegram_user_hash,created_at,expires_at,
+                last_membership_check_at,member_id,auth_method) SELECT ?,'member',telegram_user_hash,?,?,?,id,
+                'invitation' FROM members WHERE id=?""",
+                (_sha(session), _iso(now), _iso(now + timedelta(days=30)), _iso(now), member))
+        return session
+
+    def telegram_session(self, member):
+        """A session for a member who opened the account as a Telegram Mini App (signed launch data).
+
+        Stored as an account session (auth_method 'invitation'): 'telegram' belongs to the main app's
+        sessions, and the two channels must never accept each other's cookies."""
+        session = secrets.token_urlsafe(32)
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            if not self.eligible(member):
+                return None
+            now = self.store.now()
             self.db.execute("""INSERT INTO web_sessions(id_hash,role,telegram_user_hash,created_at,expires_at,
                 last_membership_check_at,member_id,auth_method) SELECT ?,'member',telegram_user_hash,?,?,?,id,
                 'invitation' FROM members WHERE id=?""",

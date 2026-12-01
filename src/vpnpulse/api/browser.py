@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
 from contextlib import asynccontextmanager
+from datetime import timedelta
 import logging
 from html import escape
 import json
@@ -17,7 +19,7 @@ from vpnpulse.cli.common import repo_root
 
 from vpnpulse.api.security import RateLimiter, client_address
 from vpnpulse.artifact_store import ArtifactCorruptError, ArtifactIdentity, ArtifactStoreError
-from vpnpulse.auth import Identity
+from vpnpulse.auth import AuthenticationError, Identity, validate_telegram_init_data
 from vpnpulse.browser_access import BrowserAccess
 from vpnpulse.browser_issuing import BrowserIssuer
 from vpnpulse.profile_service import ProfileServiceError
@@ -74,13 +76,14 @@ def error(status, code):
     raise HTTPException(status, detail={"code": code.upper()})
 
 
-def browser_routes(store, membership, service, limits):
+def browser_routes(store, membership, service, limits, bot_token=None):
     router = APIRouter(prefix=PREFIX)
     server = store.config.get("access", {}).get("browser_server_id")
     access = BrowserAccess(store, server)
     issuer = BrowserIssuer(service) if service and server else None
     xray = XrayIssuer(service) if issuer else None
     limiter, limiter_lock = RateLimiter(store.now), Lock()
+    used_launches: dict[str, object] = {}
 
     def maintenance():
         # Each remote change locks only its own device; requests never wait for this pass.
@@ -190,6 +193,72 @@ def browser_routes(store, membership, service, limits):
         response = Response(status_code=204)
         response.set_cookie(COOKIE, session, max_age=30*86400, secure=True, httponly=True, samesite="lax", path=PREFIX)
         return response
+
+    @router.post("/telegram")
+    def telegram_exchange(request: Request, payload: dict):
+        """The account opened inside Telegram: signed launch data instead of a one-time link."""
+        init_data = payload.get("init_data")
+        if limits:
+            with limiter_lock:
+                ok, retry = limiter.allow("telegram-source", client_address(request), 30)
+            if not ok:
+                return JSONResponse({"code": "RATE_LIMITED"}, status_code=429, headers={"Retry-After": str(retry)})
+        if not bot_token or not isinstance(init_data, str) or not 0 < len(init_data) <= 8192:
+            error(403, "invitation_unavailable")
+
+        class Anyone:  # membership is decided below by the group, not by this check
+            def role_for(self, telegram_user_id):
+                return "member"
+
+        try:
+            identity = validate_telegram_init_data(init_data, bot_token=bot_token, membership=Anyone(),
+                                                   now=store.now(), max_age=timedelta(minutes=10))
+        except AuthenticationError:
+            error(403, "invitation_unavailable")
+        # Launch data work once: a copy cannot open a second session within its ten minutes.
+        digest = hashlib.sha256(init_data.encode()).hexdigest()
+        moment = store.now()
+        with limiter_lock:
+            for key, until in list(used_launches.items()):
+                if until < moment:
+                    del used_launches[key]
+            replayed = digest in used_launches
+            used_launches[digest] = moment + timedelta(minutes=11)
+        # Only a known member: a stranger who opens the app is not stored, as with the bot.
+        row = store.db.execute("SELECT id FROM members WHERE telegram_user_hash=?",
+                               (store._member_hash(identity.telegram_user_id),)).fetchone()
+        if row and access.session_member(request.cookies.get(COOKIE, "")) == row[0] and entitled(row[0]):
+            return Response(status_code=204)  # already signed in here: no extra session
+        if replayed:
+            error(403, "invitation_unavailable")
+        session = access.telegram_session(row[0]) if row and entitled(row[0]) else None
+        if not session:
+            error(403, "invitation_unavailable")
+        response = Response(status_code=204)
+        response.set_cookie(COOKIE, session, max_age=30*86400, secure=True, httponly=True, samesite="lax", path=PREFIX)
+        return response
+
+    @router.post("/handoff")
+    def handoff(request: Request):
+        """A one-time link to this account in the phone's browser: files download reliably there."""
+        member = authenticated(request, online=True)
+        origin = (store.config.get("access") or {}).get("browser_account_origin")
+        if not origin:
+            error(503, "handoff_unavailable")
+        token = access.handoff(member)
+        if not token:
+            error(429, "rate_limited")
+        return {"url": f"{origin.rstrip('/')}/account/#{token}"}
+
+    @router.get("/status")
+    def service_status(request: Request):
+        """One word about the service for a signed-in member; no names, addresses or details."""
+        authenticated(request)
+        row = store.db.execute("SELECT state,evaluated_at,fresh_until FROM state_snapshots WHERE scope_key=?",
+                               (f"server:{server}",)).fetchone()
+        fresh = bool(row) and (row[2] is None or row[2] > _iso(store.now()))
+        state = row[0] if fresh and row[0] in {"operational", "degraded", "unavailable"} else "unknown"
+        return {"state": state, "checked_at": row[1] if row else None}
 
     @router.delete("/session")
     def logout(request: Request, everywhere: bool = False):

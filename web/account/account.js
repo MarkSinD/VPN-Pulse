@@ -5,8 +5,16 @@ const message = document.querySelector('#message');
 let lang = navigator.language.startsWith('en') ? 'en' : 'ru';
 let words, timer;
 let token = location.hash.slice(1);
+// Opened as a Telegram Mini App: the launch data in the fragment replaces the one-time link.
+const launch = new URLSearchParams(token);
+let telegram = launch.has('tgWebAppData') ? launch.get('tgWebAppData') : null;
+if (telegram) token = '';
 // Keep the secret in memory only: out of the address bar, history and synced tabs at once.
-if (token) history.replaceState(null, '', location.pathname);
+if (token || telegram) history.replaceState(null, '', location.pathname);
+// Remembered for this tab, so a reload inside Telegram still offers the browser.
+let insideTelegram = Boolean(telegram);
+try { if (insideTelegram) sessionStorage.setItem('inside', '1'); else insideTelegram = sessionStorage.getItem('inside') === '1'; }
+catch { /* storage may be off */ }
 const say = key => { message.textContent = words[key] || words.error; };
 // Older browsers lack crypto.randomUUID; build a version 4 UUID from getRandomValues instead.
 function requestId() {
@@ -95,7 +103,18 @@ async function refresh() {
   clearTimeout(timer);
   if (token) { login(); return; }
   const {devices, limit, apps = {}, links = false} = await api('/devices');
-  view.replaceChildren(el('h2', words.devices));
+  const status = await api('/status').catch(() => ({state: 'unknown'}));
+  view.replaceChildren(el('p', words.statusLabel + ' ' + words['state_' + status.state]));
+  if (insideTelegram) {
+    // Inside Telegram a file often cannot be saved: the same account opens in the phone's browser.
+    view.append(action('openBrowser', async () => {
+      const {url} = await api('/handoff', 'POST');
+      const a = el('a', words.openBrowserLink); a.href = url; a.target = '_blank'; a.rel = 'noopener noreferrer';
+      a.className = 'action';
+      message.replaceChildren(a);
+    }));
+  }
+  view.append(el('h2', words.devices));
   let pending = false;
   for (const d of devices.filter(x => !x.revoked_at)) {
     const card = el('article'); card.dataset.id = d.id;
@@ -173,11 +192,23 @@ async function refresh() {
     help.append(links);
   }
   for (const os of ['android','iphone','windows']) help.append(el('p', words[os]));
+  if (links) {
+    const second = el('details'); second.append(el('summary', words.secondHelp));
+    for (const key of ['secondAndroid', 'secondIphone', 'secondWindows']) second.append(el('p', words[key]));
+    view.append(second);
+  }
+  const trouble = el('details'); trouble.append(el('summary', words.troubleTitle));
+  for (const key of ['trouble1', 'trouble2', 'trouble3', 'whitelist']) trouble.append(el('p', words[key]));
+  view.append(trouble);
   view.append(help, action('logout', async () => { await api('/session', 'DELETE'); await loadWords(); login(); }),
               action('logoutAll', async () => { await api('/session?everywhere=true', 'DELETE'); await loadWords(); login(); }));
   if (pending) timer = setTimeout(() => refresh().catch(failure), 5000);
 }
 async function start() {
+  if (telegram) {
+    const data = telegram; telegram = null;
+    try { await api('/telegram', 'POST', {init_data: data}); } catch (e) { /* falls back to the sign-in text */ }
+  }
   await loadWords();
   message.textContent = '';
   try { await refresh(); } catch (e) { if (e.status === 401) login(); else failure(e); }

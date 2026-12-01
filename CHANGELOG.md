@@ -19,6 +19,9 @@ release is cut.
   remove cycles cannot empty the address pool; a ban is applied as soon as an unreachable VPN host is
   back, instead of after the retry pause.
 - The helper keeps the owner and group of a file it replaces.
+- The account opens as a Telegram Mini App: the bot's `/start` reply has a button, the page signs in with
+  Telegram's signed launch data (`POST /api/v1/browser/telegram`), shows a status word, help for both apps and
+  «open in the browser» (one-time link) for saving files. The bot's link text now says 24 hours.
 - Browser account: a subscription address per device for Xray clients (one link per line, refreshed hourly,
   empty after removal or ban) with a copy button and a server-rendered QR code. New dependency: `segno`.
 - Entry probe (`deploy/probe-entry`, [docs](docs/probes/entry.md)): AWG, XHTTP and Reality of one entry must each

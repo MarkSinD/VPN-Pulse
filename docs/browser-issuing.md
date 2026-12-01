@@ -191,6 +191,26 @@ Reality as `backup`. The public account script names neither protocol.
 - **Return to the group.** Unlike the AWG peer, which a member who comes back within the grace keeps,
   the Xray client is removed when the leave is due; the member asks for the links again.
 
+## The account as a Telegram Mini App
+
+The bot's reply to `/start` carries the one-time link and a button that opens the same account
+inside Telegram (`web_app` with the account URL, never the link's secret). Telegram passes signed
+launch data in the fragment (`#tgWebAppData=…`); the page sends it to `POST /api/v1/browser/telegram`,
+which checks the signature with the bot token (at most ten minutes old, each copy once), takes only a
+known member who is still in the group, and sets the usual account session cookie (an account session,
+never one of the main app). Strangers are not stored; an open session is reused.
+
+- Inside Telegram a file often cannot be saved, so the page offers «Open in the browser»: a one-time
+  link (`POST /handoff`, five a day, counted apart from the bot's links; only the newest one works).
+- The page shows one status word for the account's server (`GET /status`: working, partly working,
+  not working, no fresh data) and help for AmneziaVPN, the subscription client, what to do when it stops
+  working, and an honest line about mobile whitelists.
+- Telegram Web (in a desktop browser) embeds Mini Apps in a cross-site frame where the session cookie
+  is not kept; there the one-time link in the message is the way in. The Telegram apps use their own
+  web view and work.
+- The older Mini App (`web/src`, status and administration) is not published on the account domain:
+  its build inlines every text, which would name the service to any visitor.
+
 ## Failure and removal
 
 The site generates a client X25519 pair. The helper supplies the PSK. Attachment publication commits

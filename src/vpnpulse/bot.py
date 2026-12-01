@@ -175,8 +175,13 @@ class TelegramBot:
     def reply_link(self, chat_id: int, lang: str, link: str | None) -> bool:
         """A personal account link for a member, otherwise a neutral text without the account address."""
         text = self.i18n.t(lang, "bot.link", link=link) if link else self.i18n.t(lang, "bot.neutral")
+        extra = {}
+        if link:
+            # The same account also opens right inside Telegram; Telegram signs who opened it.
+            extra["reply_markup"] = {"inline_keyboard": [[{"text": self.i18n.t(lang, "bot.openAccount"),
+                                                           "web_app": {"url": link.split("#", 1)[0]}}]]}
         return self._call("sendMessage", chat_id=chat_id, text=text, disable_notification=True,
-                          link_preview_options={"is_disabled": True}, protect_content=True) is not None
+                          link_preview_options={"is_disabled": True}, protect_content=True, **extra) is not None
 
     # ---------- the loop ----------
     def stop(self) -> None:
