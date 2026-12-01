@@ -176,6 +176,18 @@ Reality as `backup`. The public account script names neither protocol.
 - **Removal.** Removing the device, a ban or a leave after the grace removes the client from the
   file and from the running Xray. An unreachable host leaves the client `removing`; the background
   pass finishes it, and the leave job stays open until no client is live.
+- **Subscription.** Each device with a client also has a subscription address
+  (`/api/v1/browser/feed/<token>`, under the same path the account site already proxies). Xray clients
+  such as Happ add it once and refresh it every hour (`profile-update-interval: 1`); it lists the XHTTP
+  and the Reality link. After a removal, a ban or a leave it answers an empty list, so the client drops
+  the servers on its next refresh. The account shows the address, a copy button and an SVG QR code
+  (`segno`, rendered on the server: the account's CSP admits images from its own origin only). The token
+  is a bearer secret: the database keeps its sha256; the token itself sits encrypted in the artifact
+  store. `access.feed_title` sets the title shown in the client (default `Connection`; a title outside
+  printable ASCII is sent as `base64:` of its UTF-8). The subscription is empty as soon as the member is
+  out of the group, also during the leave grace in which the AWG peer still works: a client that
+  refreshes then stops offering the servers. One API process is assumed (the token is created under the
+  in-process device lock).
 - **Return to the group.** Unlike the AWG peer, which a member who comes back within the grace keeps,
   the Xray client is removed when the leave is due; the member asks for the links again.
 

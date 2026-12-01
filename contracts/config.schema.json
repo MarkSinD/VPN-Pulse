@@ -136,6 +136,7 @@
         },
         "browser_device_limit": { "type": "integer", "minimum": 1, "default": 3 },
         "browser_device_daily_limit": { "type": "integer", "minimum": 1, "description": "new devices per member in 24 hours, removed ones included; default twice browser_device_limit" },
+        "feed_title": { "type": "string", "maxLength": 25, "description": "profile-title of the per-device subscription (default Connection)" },
         "browser_account_origin": {
           "type": "string",
           "pattern": "^https://[A-Za-z0-9.-]{1,253}(:[0-9]{1,5})?/?$",

@@ -19,6 +19,8 @@ release is cut.
   remove cycles cannot empty the address pool; a ban is applied as soon as an unreachable VPN host is
   back, instead of after the retry pause.
 - The helper keeps the owner and group of a file it replaces.
+- Browser account: a subscription address per device for Xray clients (one link per line, refreshed hourly,
+  empty after removal or ban) with a copy button and a server-rendered QR code. New dependency: `segno`.
 - Entry probe (`deploy/probe-entry`, [docs](docs/probes/entry.md)): AWG, XHTTP and Reality of one entry must each
   answer from the exit address; reported as an abroad probe.
 - Security (M-07, rest): `vpn-pulse backup` refuses a plain archive unless `--encrypt-to PUBKEY` (gpg) or

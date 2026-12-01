@@ -152,6 +152,47 @@ class XrayIssuer:
                                                   sha256=row[2], size_bytes=row[3]).decode()
         return links(str(uuid.UUID(client)), settings, name)
 
+    def feed_token(self, member: str, device: str, server_id: str) -> str:
+        """The device's subscription token, created on first use. Raises ProfileServiceError."""
+        with self.service.device_lock(device):
+            row = self.db.execute(
+                "SELECT x.id,x.feed_storage_key,x.feed_sha256,x.feed_size_bytes FROM device_xray x "
+                "JOIN devices d ON d.id=x.device_id WHERE x.device_id=? AND x.member_id=? AND x.server_id=? "
+                "AND x.state='active' AND d.revoked_at IS NULL", (device, member, server_id)).fetchone()
+            if not row:
+                raise ProfileServiceError("not_found")
+            record, key, digest, size = row
+            identity = ArtifactIdentity(record, member, server_id, 1, "feed")
+            store = self.service.artifact_store
+            if key:
+                return store.read(key, identity, sha256=digest, size_bytes=size).decode()
+            token = secrets.token_urlsafe(32)
+            blob = store.put(identity, token.encode(),
+                             storage_key=hashlib.sha256(f"feed:{record}".encode()).hexdigest()[:32] + ".bin")
+            with self.db:
+                self.db.execute("UPDATE device_xray SET feed_hash=?,feed_storage_key=?,feed_sha256=?,feed_size_bytes=?,"
+                                "updated_at=? WHERE id=? AND feed_hash IS NULL",
+                                (hashlib.sha256(token.encode()).hexdigest(), blob["storage_key"], blob["sha256"],
+                                 blob["size_bytes"], _iso(self.store.now()), record))
+            return token
+
+    def feed(self, token: str, eligible) -> tuple[bool, list[str]]:
+        """(known, links) for a subscription token. A removed device or a member without access gets
+        an empty list, so a client that refreshes drops the servers instead of keeping them."""
+        row = self.db.execute(
+            "SELECT x.id,x.member_id,x.device_id,x.server_id,x.state,d.revoked_at,d.name FROM device_xray x "
+            "JOIN devices d ON d.id=x.device_id WHERE x.feed_hash=?", (hashlib.sha256(token.encode()).hexdigest(),)).fetchone()
+        if not row:
+            return False, []
+        record, member, device, server_id, state, revoked, name = row
+        if state != "active" or revoked or not eligible(member):
+            return True, []
+        try:
+            pair = self.links(member, device, server_id, name)
+        except (ProfileServiceError, ArtifactStoreError, OSError, ValueError):
+            return True, []
+        return True, [pair["xhttp"], pair["reality"]]
+
     def settle_device(self, device: str) -> None:
         """Remove the clients of a removed device and finish interrupted work."""
         with self.service.device_lock(device):
@@ -205,8 +246,10 @@ class XrayIssuer:
         except Exception:
             return False
         self._set(record, "removed")
-        try:
-            self.service.artifact_store.delete(key)
-        except ArtifactStoreError:
-            pass
+        feed_key = self.db.execute("SELECT feed_storage_key FROM device_xray WHERE id=?", (record,)).fetchone()[0]
+        for blob in filter(None, (key, feed_key)):
+            try:
+                self.service.artifact_store.delete(blob)
+            except ArtifactStoreError:
+                pass
         return True

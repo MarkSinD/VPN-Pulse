@@ -66,11 +66,17 @@ function login() {
     await refresh();
   }));
 }
-function showLinks(card, pair) {
+function showLinks(card, pair, path) {
   card.querySelector('.links')?.remove();
   const box = el('div'); box.className = 'links';
-  box.append(el('p', words.linksHint));
-  for (const [key, label] of [['main', 'mainLink'], ['backup', 'backupLink']]) {
+  box.append(el('p', words.feedHint));
+  // One address the app refreshes by itself; QR for adding it from another device.
+  const qr = el('img'); qr.className = 'qr'; qr.alt = words.feedQr; qr.src = base + path + '/links/qr';
+  box.append(qr);
+  const rows = [['feed', 'feedLink'], ['main', 'mainLink'], ['backup', 'backupLink']].filter(([key]) => pair[key]);
+  if (!pair.feed) { qr.remove(); details = box; }
+  let details = null;
+  for (const [key, label] of rows) {
     const row = el('div'); row.className = 'link-row';
     const field = el('input'); field.readOnly = true; field.value = pair[key];
     field.id = 'link-' + key + '-' + card.dataset.id; field.setAttribute('aria-label', words[label]);
@@ -80,7 +86,8 @@ function showLinks(card, pair) {
       catch { field.focus(); field.select(); copy.textContent = words.selected; }
     };
     row.append(el('span', words[label]), field, copy);
-    box.append(row);
+    if (key === 'feed') { box.append(row); details = el('details'); details.append(el('summary', words.linksHint)); box.append(details); }
+    else details.append(row);
   }
   card.append(box);
 }
@@ -107,7 +114,7 @@ async function refresh() {
         if (d.links !== 'active') { say('preparing'); await api(path + '/links', 'POST'); d.links = 'active'; }
         const pair = await api(path + '/links');
         message.textContent = '';
-        showLinks(card, pair);
+        showLinks(card, pair, path);
       }));
     } else if (['reserved','needs_review','revoking'].includes(d.profile_state)) {
       actions.append(el('span', words[d.profile_state === 'reserved' ? 'preparing' : 'checking']));

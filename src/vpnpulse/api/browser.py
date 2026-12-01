@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 from contextlib import asynccontextmanager
 import logging
 from html import escape
@@ -27,7 +28,7 @@ PREFIX = "/api/v1/browser"
 COOKIE = "account_session"
 HEADERS = {"Cache-Control": "no-store", "Referrer-Policy": "no-referrer",
            "X-Content-Type-Options": "nosniff", "X-Robots-Tag": "noindex, nofollow",
-           "Content-Security-Policy": "default-src 'none'; script-src 'self'; style-src 'self'; "
+           "Content-Security-Policy": "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; "
                                       "connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"}
 
 
@@ -300,8 +301,61 @@ def browser_routes(store, membership, service, limits):
             error(404 if exc.code == "not_found" else 503, exc.code)
         except (ArtifactStoreError, OSError, sqlite3.Error, ValueError):
             error(503, "xray_unavailable")
+        try:  # the single links stay usable even if only the subscription cannot be read
+            feed = feed_url(xray.feed_token(member, device, server))
+        except (ProfileServiceError, ArtifactStoreError, OSError, sqlite3.Error):
+            feed = None
         authenticated(request)  # rights checked again after reading, as for the file
-        return {"main": result["xhttp"], "backup": result["reality"]}
+        return {"main": result["xhttp"], "backup": result["reality"], "feed": feed}
+
+    def feed_url(token):
+        """Absolute address for the client; without a configured account origin there is none."""
+        origin = (store.config.get("access") or {}).get("browser_account_origin")
+        return f"{origin.rstrip('/')}{PREFIX}/feed/{token}" if origin else None
+
+    @router.get("/devices/{device}/links/qr")
+    def links_qr(device: str, request: Request):
+        """The subscription address as an SVG QR code, for adding it from another device."""
+        member = authenticated(request, online=True)
+        if not xray or not xray.available(server):
+            error(503, "xray_unavailable")
+        ready_device(member, device)
+        try:
+            token = xray.feed_token(member, device, server)
+        except ProfileServiceError as exc:
+            error(404 if exc.code == "not_found" else 503, exc.code)
+        except (ArtifactStoreError, OSError, sqlite3.Error):
+            error(503, "xray_unavailable")
+        address = feed_url(token)
+        if not address:
+            error(404, "not_found")
+        import io
+        import segno
+        buffer = io.BytesIO()
+        segno.make(address, error="m").save(buffer, kind="svg", scale=6, border=2, dark="#000", light="#fff")
+        authenticated(request)  # rights checked again, as for the file
+        return Response(buffer.getvalue(), media_type="image/svg+xml")
+
+    @router.get("/feed/{token}")
+    def feed(token: str, request: Request):
+        """Subscription for Xray clients: one share link per line, no cookie. A removed device or a
+        member without access gets an empty list, so the client drops the servers on its next refresh."""
+        if limits:
+            with limiter_lock:
+                ok, retry = limiter.allow("feed", client_address(request), 60)
+            if not ok:
+                return JSONResponse({"code": "RATE_LIMITED"}, status_code=429, headers={"Retry-After": str(retry)})
+        if not xray or not re.fullmatch(r"[A-Za-z0-9_-]{43}", token):
+            error(404, "not_found")
+        known, lines = xray.feed(token, access.eligible)
+        if not known:
+            error(404, "not_found")
+        title = str((store.config.get("access") or {}).get("feed_title") or "Connection")[:25]
+        # HTTP headers are latin-1: a title outside printable ASCII goes as base64 of its UTF-8 bytes.
+        if not (title.isascii() and title.isprintable()):
+            title = "base64:" + base64.b64encode(title.encode()).decode()
+        return Response("".join(line + "\n" for line in lines), media_type="text/plain; charset=utf-8",
+                        headers={"profile-title": title, "profile-update-interval": "1"})
 
     @router.get("/operations/{operation}")
     def operation_status(operation: str, request: Request):

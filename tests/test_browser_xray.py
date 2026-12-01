@@ -190,3 +190,75 @@ def test_member_banned_while_the_add_runs_gets_no_live_client(xenv):
 def test_wrong_deployment_block_is_refused_before_any_change(change):
     with pytest.raises(ProfileServiceError, match="invalid_config_xray"):
         xray_settings({"xray": {**XRAY, **change}})
+
+
+def feed_of(client, device):
+    url = client.get(f"{BASE}/devices/{device}/links").json()["feed"]
+    return "/" + url.split("/", 3)[3]
+
+
+def test_subscription_lists_both_links_and_empties_after_removal(xenv):
+    db, service, member, access, issuer, remote = xenv
+    service.config["access"]["browser_account_origin"] = "https://account.example.invalid"
+    client = client_for(service)
+    login(client, access, member)
+    device = ready_device(access, issuer, member)
+    client.post(f"{BASE}/devices/{device}/links")
+    links = client.get(f"{BASE}/devices/{device}/links").json()
+    assert links["feed"].startswith("https://account.example.invalid/api/v1/browser/feed/")
+    path = feed_of(client, device)
+    assert feed_of(client, device) == path  # the same address every time
+    anonymous = client_for(service)
+    answer = anonymous.get(path)
+    assert answer.status_code == 200 and answer.headers["profile-update-interval"] == "1"
+    assert answer.text.splitlines() == [links["main"], links["backup"]]
+    assert answer.headers["cache-control"] == "no-store"
+    token = path.rsplit("/", 1)[1]
+    assert token not in repr(db.execute("SELECT * FROM device_xray").fetchall())  # only its hash is stored
+    svg = client.get(f"{BASE}/devices/{device}/links/qr")
+    assert svg.status_code == 200 and svg.headers["content-type"].startswith("image/svg+xml") and b"<svg" in svg.content
+    client.delete(f"{BASE}/devices/{device}")
+    emptied = anonymous.get(path)
+    assert emptied.status_code == 200 and emptied.text == ""
+    assert anonymous.get(path[:-1] + ("A" if path[-1] != "A" else "B")).status_code == 404
+    assert anonymous.get(f"{BASE}/feed/short").status_code == 404
+
+
+def test_subscription_of_a_banned_member_is_empty(xenv):
+    db, service, member, access, issuer, remote = xenv
+    service.config["access"]["browser_account_origin"] = "https://account.example.invalid"
+    client = client_for(service)
+    login(client, access, member)
+    device = ready_device(access, issuer, member)
+    client.post(f"{BASE}/devices/{device}/links")
+    path = feed_of(client, device)
+    service.store.record_membership(Identity(1, "member"), "banned", source="chat_member",
+                                    external_event_id="telegram:ban-feed", now=service.store.now())
+    answer = client_for(service).get(path)
+    assert answer.status_code == 200 and answer.text == ""
+
+
+def test_non_ascii_title_goes_as_base64(xenv):
+    """Review stage 3: a Cyrillic title must not break the response (headers are latin-1)."""
+    import base64
+    db, service, member, access, issuer, remote = xenv
+    service.config["access"].update(browser_account_origin="https://account.example.invalid", feed_title="Подключение")
+    client = client_for(service)
+    login(client, access, member)
+    device = ready_device(access, issuer, member)
+    client.post(f"{BASE}/devices/{device}/links")
+    answer = client_for(service).get(feed_of(client, device))
+    assert answer.status_code == 200
+    assert answer.headers["profile-title"] == "base64:" + base64.b64encode("Подключение".encode()).decode()
+
+
+def test_without_an_account_origin_there_is_no_subscription_address(xenv):
+    db, service, member, access, issuer, remote = xenv
+    service.config["access"].pop("browser_account_origin", None)
+    client = client_for(service)
+    login(client, access, member)
+    device = ready_device(access, issuer, member)
+    client.post(f"{BASE}/devices/{device}/links")
+    links = client.get(f"{BASE}/devices/{device}/links").json()
+    assert links["feed"] is None and links["main"].startswith("vless://")
+    assert client.get(f"{BASE}/devices/{device}/links/qr").status_code == 404
