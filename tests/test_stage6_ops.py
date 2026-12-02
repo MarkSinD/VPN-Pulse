@@ -38,13 +38,15 @@ def test_a_check_is_recorded_without_an_address_and_explained(checked):
     def post(**body):
         return client.post(BASE + "/check", json={"network": "mobile", "main_ok": None, "backup_ok": None, **body})
     assert post(main_ok=False, backup_ok=False).json() == {"verdict": "unreachable"}
-    assert post(main_ok=True, backup_ok=False).json() == {"verdict": "reachable"}
+    assert post(main_ok=True, backup_ok=False).json() == {"verdict": "partial"}
+    assert post(main_ok=True, backup_ok=True).json() == {"verdict": "reachable"}
     assert post().json() == {"verdict": "unknown"}
     service.config["access"]["exit_addresses"] = ["testclient"]
     assert post(main_ok=False, backup_ok=False).json() == {"verdict": "viaExit"}
     assert post(network="cable").status_code == 422
     rows = db.execute("SELECT via_exit,main_ok,backup_ok,network FROM reachability_checks ORDER BY rowid").fetchall()
-    assert rows == [(0, 0, 0, "mobile"), (0, 1, 0, "mobile"), (0, None, None, "mobile"), (1, 0, 0, "mobile")]
+    assert rows == [(0, 0, 0, "mobile"), (0, 1, 0, "mobile"), (0, 1, 1, "mobile"), (0, None, None, "mobile"),
+                    (1, 0, 0, "mobile")]
     assert "testclient" not in repr(db.execute("SELECT * FROM reachability_checks").fetchall())
 
 
@@ -118,3 +120,40 @@ def test_old_checks_are_swept(checked):
     db.commit()
     assert service.store.sweep(now)["reachability_checks"] == 1
     assert db.execute("SELECT count(*) FROM reachability_checks").fetchone()[0] == 1
+
+
+def test_journal_keeps_one_interval_per_transport(checked):
+    """XHTTP failing while Reality answers is one ongoing XHTTP interval, not pieces of zero length."""
+    db, service, member, access, client = checked
+    now = service.store.now()
+    for protocol in ("p-xhttp", "p-reality"):
+        db.execute("INSERT INTO protocols(id,server_id,kind,label_key,enabled,coverage_state,created_at,updated_at) "
+                   "VALUES (?,'s1',?,'x',1,'covered',?,?)", (protocol, protocol, ops._iso(now), ops._iso(now)))
+    def observe(minutes, protocol, result, error=None):
+        moment = ops._iso(now - timedelta(minutes=minutes))
+        db.execute("INSERT INTO observations(id,server_id,protocol_id,source_kind,network_scope,observed_at,received_at,"
+                   "result,fresh_until,confidence,metrics_json,error_code) VALUES (?,?,?,'abroad','abroad',?,?,?,?,"
+                   "'high','{}',?)", (f"{protocol}-{minutes}", "s1", protocol, moment, moment, result, moment, error))
+    for minutes in (10, 8, 6):
+        observe(minutes, "p-xhttp", "failure", "XHTTP_NO_ANSWER")
+        observe(minutes - 1, "p-reality", "success")
+    observe(4, "p-reality", "failure", "REALITY_NO_ANSWER")
+    observe(3, "p-reality", "not_run")
+    observe(2, "p-reality", "success")
+    db.commit()
+    failures = [e for e in ops.journal(db, "s1", now=now) if e["kind"] == "probe_failure"]
+    xhttp = [e for e in failures if e["transport"] == "p-xhttp"]
+    reality = [e for e in failures if e["transport"] == "p-reality"]
+    assert len(xhttp) == 1 and xhttp[0]["ongoing"] and xhttp[0]["from"] < xhttp[0]["to"]
+    assert len(reality) == 1 and not reality[0].get("ongoing") and reality[0]["errors"] == ["REALITY_NO_ANSWER"]
+
+
+def test_one_port_blocked_for_two_members_raises_its_own_alert(checked):
+    db, service, member, access, client = checked
+    now = service.store.now()
+    client.post(BASE + "/check", json={"network": "mobile", "main_ok": True, "backup_ok": False})
+    other = service.store.record_membership(Identity(2, "member"), "active", source="admin_import", now=now)
+    db.execute("INSERT INTO reachability_checks VALUES ('y',?, 's1', ?, 0, 1, 0, 'home')", (other, ops._iso(now)))
+    db.commit()
+    alerts = ops.check_reachability(db, "s1", now=now)
+    assert [key for key, _ in alerts] == ["reachability:backup"] and "backup port" in alerts[0][1]

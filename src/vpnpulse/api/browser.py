@@ -323,6 +323,8 @@ def browser_routes(store, membership, service, limits, bot_token=None):
             verdict = "viaExit"
         elif flags["main_ok"] is None and flags["backup_ok"] is None:
             verdict = "unknown"
+        elif 0 in (flags["main_ok"], flags["backup_ok"]) and 1 in (flags["main_ok"], flags["backup_ok"]):
+            verdict = "partial"
         elif flags["main_ok"] or flags["backup_ok"]:
             verdict = "reachable"
         else:

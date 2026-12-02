@@ -1706,6 +1706,18 @@ class SqliteStore:
             ).fetchall()
         }
 
+    def revoked_fingerprints(self, server_id: str) -> set[str]:
+        """Peers the site took away. Found on the host again (a restore from an older copy), they are a leak."""
+        return {row[0] for row in self.db.execute(
+            "SELECT public_key_fingerprint FROM vpn_profiles WHERE server_id=? AND profile_kind='awg' AND state='revoked' "
+            "AND public_key_fingerprint IS NOT NULL", (server_id,)).fetchall()}
+
+    def device_xray_references(self, server_id: str) -> dict[str, str]:
+        """The host's reference of each per-device Xray client (derived from its label) and the client's state."""
+        return {hashlib.sha256(f"vpnpulse-{label}".encode()).hexdigest()[:12]: state
+                for label, state in self.db.execute(
+                    "SELECT label,state FROM device_xray WHERE server_id=?", (server_id,)).fetchall()}
+
     def managed_reality_profiles(self, server_id: str) -> dict[str, dict]:
         """Return one-way credential references only; raw VLESS UUIDs never enter SQLite."""
         return {

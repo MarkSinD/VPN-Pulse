@@ -83,7 +83,8 @@ def command_journal(args: argparse.Namespace, out: Output) -> int:
         return 0
     for event in events:
         if event["kind"] == "probe_failure":
-            out.line(f"{event['from']} … {event['to']}  checks from abroad failed: {', '.join(event['errors'])}"
+            out.line(f"{event['from']} … {event['to']}  {event.get('transport') or 'entry'}: checks from abroad failed: "
+                     f"{', '.join(event['errors'])}"
                      + ("  (ongoing)" if event.get("ongoing") else ""))
         elif event["kind"] == "member_checks":
             where = "through the VPN" if event["via_exit"] else "from their own network"

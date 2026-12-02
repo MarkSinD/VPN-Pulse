@@ -312,7 +312,7 @@ paths:
                 type: object
                 required: [verdict]
                 properties:
-                  verdict: { type: string, enum: [viaExit, reachable, unreachable, unknown] }
+                  verdict: { type: string, enum: [viaExit, reachable, partial, unreachable, unknown] }
         default: { $ref: "#/components/responses/Problem" }
   /browser/devices/{device}/links/qr:
     get:

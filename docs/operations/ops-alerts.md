@@ -21,6 +21,7 @@ Run it from `deploy/systemd/vpn-pulse-ops.timer` (every five minutes, as the ser
 | Alert | When | Repeats after |
 |---|---|---|
 | `reachability` | at least `ops.reachability_members` (2) members failed from their own networks within `ops.reachability_minutes` (30) | 1 hour |
+| `reachability:main`, `reachability:backup` | at least `ops.reachability_members` members reached one port of the entry but not the other within `ops.reachability_minutes`: that transport may be filtered | 1 hour |
 | `cert:<server>` | the certificate on the entry's XHTTP port expires within `ops.cert_days` (30), or cannot be checked | 1 day |
 | `backup` | the file `ops.backup_stamp` is older than `ops.backup_max_hours` (26) or missing; the backup script touches it after a successful upload | 6 hours |
 | `pool` | free addresses of the browser server at or below `access.pool_low_free_addresses` | 1 day |

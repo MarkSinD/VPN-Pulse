@@ -161,3 +161,35 @@ def test_failed_lifecycle_revoke_retries_remote_operation_before_completing(tmp_
     assert service.store.member_profiles(member)[0]["state"] == "revoked"
     assert db.execute("SELECT state FROM access_lifecycle_jobs").fetchone()[0] == "completed"
     assert provisioner.calls == 3
+
+
+def test_a_revoked_peer_or_client_back_on_the_host_is_not_in_order(tmp_path):
+    """A restore from a copy older than a revocation must not pass the check before the entry opens."""
+    import hashlib
+    provisioner = FakeProvisioner(); db, service, member = setup(tmp_path, provisioner)
+    service.issue(member_id=member, server_id="s1", public_key=KEY, idempotency_key="issue")
+    fingerprint = next(iter(service.store.managed_profiles("s1")))
+    db.execute("UPDATE vpn_profiles SET state='revoked'"); db.commit()
+    now = NOW.isoformat()
+    db.execute("INSERT INTO devices VALUES ('d1',?,'phone',?,?)", (member, now, now))
+    db.execute("INSERT INTO devices VALUES ('d2',?,'laptop',?,NULL)", (member, now))
+    for record, device, label, state in (("x1", "d1", "d-old", "removed"), ("x2", "d2", "d-live", "active")):
+        db.execute("INSERT INTO device_xray(id,device_id,member_id,server_id,label,credential_ref,storage_key,sha256,"
+                   "size_bytes,state,created_at,updated_at) VALUES (?,?,?,'s1',?,?,'k'||?,'h',1,?,?,?)",
+                   (record, device, member, label, "c" + record, record, state, now, now))
+    db.commit()
+    ref = {label: hashlib.sha256(f"vpnpulse-{label}".encode()).hexdigest()[:12] for label in ("d-old", "d-live")}
+    def inspect(peers, refs):
+        return lambda **_: {"ok": True, "live_checked": True, "fingerprints": peers, "live_fingerprints": peers,
+                            "live_peers": [], "xray_checked": True, "xray_credential_refs": refs}
+    provisioner.inspect = inspect([], [ref["d-live"]])
+    assert service.reconcile(server_id="s1")["ok"] is True
+    provisioner.inspect = inspect([fingerprint], [ref["d-live"]])
+    report = service.reconcile(server_id="s1")
+    assert report["ok"] is False and report["revoked_present"] == [fingerprint]
+    provisioner.inspect = inspect([], [ref["d-live"], ref["d-old"]])
+    report = service.reconcile(server_id="s1")
+    assert report["ok"] is False and report["xray_removed_present"] == [ref["d-old"]]
+    provisioner.inspect = inspect([], [])
+    report = service.reconcile(server_id="s1")
+    assert report["ok"] is False and report["xray_missing"] == [ref["d-live"]]

@@ -59,6 +59,7 @@
   "account.checkRunning": "Checking…",
   "account.verdict_viaExit": "The VPN is on and the request came through our exit — everything works.",
   "account.verdict_reachable": "The server is reachable from your network. If the VPN still does not connect, try the other way in the account or write to the owner.",
+  "account.verdict_partial": "Only one of the two ways to connect answers from your network. If it does not connect, choose the other one in the app. The check is recorded: if it is not only you, the owner gets an alert.",
   "account.verdict_unreachable": "The server is not reachable from your network right now. The check is recorded: if it is not only you, the owner gets an alert.",
   "account.verdict_unknown": "The check is recorded, but whether the server is reachable from here could not be tested.",
   "account.limit": "Device limit reached.",

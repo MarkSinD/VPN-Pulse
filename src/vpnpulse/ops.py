@@ -82,14 +82,22 @@ def check_reachability(db, server_id: str | None, *, now: datetime, minutes: int
     if not server_id:
         return []
     rows = db.execute(
-        "SELECT member_id,network FROM reachability_checks WHERE server_id=? AND created_at>? AND via_exit=0 "
-        "AND main_ok=0 AND backup_ok=0", (server_id, _iso(now - timedelta(minutes=minutes)))).fetchall()
-    people = {member for member, _ in rows}
-    if len(people) < members:
-        return []
-    networks = sorted({network for _, network in rows})
-    return [("reachability", f"{server_id}: {len(people)} members could not reach the entry from their own "
-                             f"networks in {minutes} minutes ({', '.join(networks)}); the address may be blocked")]
+        "SELECT member_id,network,main_ok,backup_ok FROM reachability_checks WHERE server_id=? AND created_at>? "
+        "AND via_exit=0 AND (main_ok=0 OR backup_ok=0)", (server_id, _iso(now - timedelta(minutes=minutes)))).fetchall()
+    alerts = []
+    whole = [(m, n) for m, n, main, backup in rows if not main and not backup]
+    if len({m for m, _ in whole}) >= members:
+        alerts.append(("reachability", f"{server_id}: {len({m for m, _ in whole})} members could not reach the entry "
+                       f"from their own networks in {minutes} minutes ({', '.join(sorted({n for _, n in whole}))}); "
+                       "the address may be blocked"))
+    # One port blocked while the other answers: a single transport filtered in their networks.
+    for name, failed, answered in (("main", 2, 3), ("backup", 3, 2)):
+        part = [(row[0], row[1]) for row in rows if row[failed] == 0 and row[answered] == 1]
+        if len({m for m, _ in part}) >= members:
+            alerts.append((f"reachability:{name}", f"{server_id}: {len({m for m, _ in part})} members reached the entry "
+                           f"but not its {name} port from their own networks in {minutes} minutes "
+                           f"({', '.join(sorted({n for _, n in part}))}); that transport may be filtered"))
+    return alerts
 
 
 def telegram_sender(token_file: str, chat_id) -> Callable[[str], bool]:
@@ -131,19 +139,22 @@ def journal(db, server_id: str | None, *, now: datetime, days: int = 14) -> list
     (counts per hour, never who) and the alerts that were sent."""
     since = _iso(now - timedelta(days=days))
     events: list[dict] = []
-    current = None
-    for observed, result, error in db.execute(
-            "SELECT observed_at,result,error_code FROM observations WHERE source_kind='abroad' AND server_id=? "
-            "AND observed_at>? ORDER BY observed_at", (server_id, since)).fetchall():
+    # One interval per transport: a success of another transport says nothing about this one.
+    open_intervals: dict[str, dict] = {}
+    for protocol, observed, result, error in db.execute(
+            "SELECT coalesce(protocol_id,''),observed_at,result,error_code FROM observations "
+            "WHERE source_kind='abroad' AND server_id=? AND observed_at>? ORDER BY observed_at",
+            (server_id, since)).fetchall():
+        current = open_intervals.get(protocol)
         if result == "failure":
             if current is None:
-                current = {"kind": "probe_failure", "from": observed, "to": observed, "errors": set()}
+                current = open_intervals[protocol] = {"kind": "probe_failure", "transport": protocol or None,
+                                                      "from": observed, "to": observed, "errors": set()}
             current["to"] = observed
             current["errors"].add(error or "UNKNOWN")
         elif result == "success" and current is not None:  # a skipped run (not_run) does not end a failure
-            events.append({**current, "errors": sorted(current["errors"])})
-            current = None
-    if current is not None:
+            events.append({**open_intervals.pop(protocol), "errors": sorted(current["errors"])})
+    for current in open_intervals.values():
         events.append({**current, "errors": sorted(current["errors"]), "ongoing": True})
     for hour, network, via_exit, reached, total, people in db.execute(
             "SELECT substr(created_at,1,13),network,via_exit,sum(coalesce(main_ok,0) OR coalesce(backup_ok,0)),"

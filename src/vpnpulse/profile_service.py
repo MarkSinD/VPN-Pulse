@@ -438,12 +438,23 @@ class ProfileService:
             ):
                 connected += 1
         # Unknown peers are legacy/unmanaged and are report-only by policy; never remove them here.
+        # A peer or client the site revoked is different: back on the host (a restore from an older copy),
+        # it gives a removed person their access again, so the host is not in order.
+        revoked_present = sorted(self.store.revoked_fingerprints(server_id) & (actual | disk))
+        xray: dict = {}
+        if observed.get("xray_checked") is True:
+            present = set(observed.get("xray_credential_refs") or [])
+            known = self.store.device_xray_references(server_id)
+            xray = {"xray_removed_present": sorted(ref for ref in present if known.get(ref) == "removed"),
+                    "xray_missing": sorted(ref for ref, state in known.items() if state == "active" and ref not in present),
+                    "xray_unmanaged": sorted(present - set(known))}
         return {"server_id": server_id, "managed": len(expected), "observed": len(actual),
                 "missing_managed": sorted(expected - (actual & disk)), "unmanaged": sorted((actual | disk) - expected),
                 "missing_live": sorted(expected - actual), "missing_disk": sorted(expected - disk),
-                "disk_live_drift": sorted(actual ^ disk),
+                "disk_live_drift": sorted(actual ^ disk), "revoked_present": revoked_present, **xray,
                 "connected_updated": connected, "inventory": inventory,
-                "ok": expected <= (actual & disk) and actual == disk}
+                "ok": (expected <= (actual & disk) and actual == disk and not revoked_present
+                       and not xray.get("xray_removed_present") and not xray.get("xray_missing"))}
 
     def reconcile_all(self) -> dict:
         checked = failed = connected_updated = 0
