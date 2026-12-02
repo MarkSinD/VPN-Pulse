@@ -17,6 +17,8 @@ from typing import Callable
 
 from vpnpulse.storage.store import _iso  # the storage's own format, so stored times compare as strings
 
+# The entry probe's check names (deploy/probe-entry) and the transports they test.
+TRANSPORTS = {"handshake": "AWG", "https": "XHTTP", "tcp": "REALITY"}
 REPEAT = {"reachability": timedelta(hours=1), "cert": timedelta(days=1), "backup": timedelta(hours=6),
           "pool": timedelta(days=1)}
 
@@ -139,21 +141,30 @@ def journal(db, server_id: str | None, *, now: datetime, days: int = 14) -> list
     (counts per hour, never who) and the alerts that were sent."""
     since = _iso(now - timedelta(days=days))
     events: list[dict] = []
-    # One interval per transport: a success of another transport says nothing about this one.
+    # One interval per transport: a success of another transport says nothing about this one. The entry
+    # probe sends one observation per run with each transport's result in metrics_json "checks".
     open_intervals: dict[str, dict] = {}
-    for protocol, observed, result, error in db.execute(
-            "SELECT coalesce(protocol_id,''),observed_at,result,error_code FROM observations "
+    for protocol, observed, result, error, metrics in db.execute(
+            "SELECT coalesce(protocol_id,''),observed_at,result,error_code,metrics_json FROM observations "
             "WHERE source_kind='abroad' AND server_id=? AND observed_at>? ORDER BY observed_at",
             (server_id, since)).fetchall():
-        current = open_intervals.get(protocol)
-        if result == "failure":
-            if current is None:
-                current = open_intervals[protocol] = {"kind": "probe_failure", "transport": protocol or None,
-                                                      "from": observed, "to": observed, "errors": set()}
-            current["to"] = observed
-            current["errors"].add(error or "UNKNOWN")
-        elif result == "success" and current is not None:  # a skipped run (not_run) does not end a failure
-            events.append({**open_intervals.pop(protocol), "errors": sorted(current["errors"])})
+        try:
+            checks = (json.loads(metrics or "{}").get("checks") or {})
+        except (ValueError, AttributeError):
+            checks = {}
+        parts = ({TRANSPORTS.get(check, check): value for check, value in checks.items()} if isinstance(checks, dict)
+                 and checks else {protocol: result})
+        for transport, outcome in parts.items():
+            current = open_intervals.get(transport)
+            if outcome == "failure":
+                if current is None:
+                    current = open_intervals[transport] = {"kind": "probe_failure", "transport": transport or None,
+                                                           "from": observed, "to": observed, "errors": set()}
+                current["to"] = observed
+                own = error if error and (not transport or error.startswith(transport + "_")) else None
+                current["errors"].add(own or (f"{transport}_FAILED" if transport else "UNKNOWN"))
+            elif outcome == "success" and current is not None:  # a skipped run (not_run) does not end a failure
+                events.append({**open_intervals.pop(transport), "errors": sorted(current["errors"])})
     for current in open_intervals.values():
         events.append({**current, "errors": sorted(current["errors"]), "ongoing": True})
     for hour, network, via_exit, reached, total, people in db.execute(

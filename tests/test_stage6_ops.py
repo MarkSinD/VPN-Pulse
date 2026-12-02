@@ -124,28 +124,29 @@ def test_old_checks_are_swept(checked):
 
 def test_journal_keeps_one_interval_per_transport(checked):
     """XHTTP failing while Reality answers is one ongoing XHTTP interval, not pieces of zero length."""
+    import json
     db, service, member, access, client = checked
     now = service.store.now()
-    for protocol in ("p-xhttp", "p-reality"):
-        db.execute("INSERT INTO protocols(id,server_id,kind,label_key,enabled,coverage_state,created_at,updated_at) "
-                   "VALUES (?,'s1',?,'x',1,'covered',?,?)", (protocol, protocol, ops._iso(now), ops._iso(now)))
-    def observe(minutes, protocol, result, error=None):
+    def run(minutes, error=None, **checks):
         moment = ops._iso(now - timedelta(minutes=minutes))
-        db.execute("INSERT INTO observations(id,server_id,protocol_id,source_kind,network_scope,observed_at,received_at,"
-                   "result,fresh_until,confidence,metrics_json,error_code) VALUES (?,?,?,'abroad','abroad',?,?,?,?,"
-                   "'high','{}',?)", (f"{protocol}-{minutes}", "s1", protocol, moment, moment, result, moment, error))
-    for minutes in (10, 8, 6):
-        observe(minutes, "p-xhttp", "failure", "XHTTP_NO_ANSWER")
-        observe(minutes - 1, "p-reality", "success")
-    observe(4, "p-reality", "failure", "REALITY_NO_ANSWER")
-    observe(3, "p-reality", "not_run")
-    observe(2, "p-reality", "success")
+        result = "failure" if "failure" in checks.values() else "success"
+        db.execute("INSERT INTO observations(id,server_id,source_kind,network_scope,observed_at,received_at,result,"
+                   "fresh_until,confidence,metrics_json,error_code) VALUES (?,?,'abroad','abroad',?,?,?,?,'high',?,?)",
+                   (f"run-{minutes}", "s1", moment, moment, result, moment, json.dumps({"checks": checks}), error))
+    ok = "success"
+    run(10, "XHTTP_NO_ANSWER", handshake=ok, https="failure", tcp=ok)
+    run(8, "XHTTP_NO_ANSWER", handshake=ok, https="failure", tcp=ok)
+    run(6, "XHTTP_NO_ANSWER", handshake=ok, https="failure", tcp="failure")
+    run(4, "XHTTP_NO_ANSWER", handshake="not_run", https="failure", tcp="not_run")
+    run(2, "XHTTP_NO_ANSWER", handshake=ok, https="failure", tcp=ok)
     db.commit()
     failures = [e for e in ops.journal(db, "s1", now=now) if e["kind"] == "probe_failure"]
-    xhttp = [e for e in failures if e["transport"] == "p-xhttp"]
-    reality = [e for e in failures if e["transport"] == "p-reality"]
-    assert len(xhttp) == 1 and xhttp[0]["ongoing"] and xhttp[0]["from"] < xhttp[0]["to"]
-    assert len(reality) == 1 and not reality[0].get("ongoing") and reality[0]["errors"] == ["REALITY_NO_ANSWER"]
+    xhttp = [e for e in failures if e["transport"] == "XHTTP"]
+    reality = [e for e in failures if e["transport"] == "REALITY"]
+    assert len(xhttp) == 1 and xhttp[0]["ongoing"] and xhttp[0]["errors"] == ["XHTTP_NO_ANSWER"]
+    assert xhttp[0]["from"] < xhttp[0]["to"]
+    assert len(reality) == 1 and not reality[0].get("ongoing") and reality[0]["errors"] == ["REALITY_FAILED"]
+    assert not [e for e in failures if e["transport"] == "AWG"]
 
 
 def test_one_port_blocked_for_two_members_raises_its_own_alert(checked):
