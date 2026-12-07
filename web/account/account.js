@@ -77,13 +77,15 @@ function login() {
 function showLinks(card, pair, path) {
   card.querySelector('.links')?.remove();
   const box = el('div'); box.className = 'links';
-  box.append(el('p', words.feedHint));
-  // One address the app refreshes by itself; QR for adding it from another device.
-  const qr = el('img'); qr.className = 'qr'; qr.alt = words.feedQr; qr.src = base + path + '/links/qr';
-  box.append(qr);
   const rows = [['feed', 'feedLink'], ['main', 'mainLink'], ['backup', 'backupLink']].filter(([key]) => pair[key]);
-  if (!pair.feed) { qr.remove(); details = box; }
-  let details = null;
+  // Without a subscription the single links go straight into the box.
+  let details = pair.feed ? null : box;
+  if (pair.feed) {
+    box.append(el('p', words.feedHint));
+    // One address the app refreshes by itself; QR for adding it from another device.
+    const qr = el('img'); qr.className = 'qr'; qr.alt = words.feedQr; qr.src = base + path + '/links/qr';
+    box.append(qr);
+  }
   for (const [key, label] of rows) {
     const row = el('div'); row.className = 'link-row';
     const field = el('input'); field.readOnly = true; field.value = pair[key];

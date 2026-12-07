@@ -92,6 +92,36 @@ def test_request_id_fallback_builds_valid_uuids_without_random_uuid(tmp_path):
     assert json.loads(result.stdout) == {"ok": True, "unique": 500}
 
 
+@pytest.mark.skipif(shutil.which("node") is None, reason="node is not available")
+@pytest.mark.parametrize("pair, expected", [
+    ({"feed": "https://f", "main": "vless://m", "backup": "vless://b"},
+     ["p", "img", "div:feed", "details[summary,div:main,div:backup]"]),
+    ({"main": "vless://m", "backup": "vless://b"}, ["div:main", "div:backup"]),
+])
+def test_links_show_with_and_without_a_subscription(tmp_path, pair, expected):
+    script = (ROOT / "web" / "account" / "account.js").read_text(encoding="utf-8").replace("\r\n", "\n")
+    start = script.index("function showLinks(")
+    body = script[start:script.index("\n}\n", start) + 2]
+    probe = tmp_path / "probe.js"
+    probe.write_text(
+        "class Node { constructor(tag) { this.tag = tag; this.children = []; this.dataset = {}; this.parent = null; }\n"
+        "  append(...n) { for (const c of n) { c.parent = this; this.children.push(c); } }\n"
+        "  remove() { if (this.parent) this.parent.children = this.parent.children.filter(c => c !== this); }\n"
+        "  setAttribute() {} querySelector() { return null; } }\n"
+        "const document = {createElement: tag => new Node(tag)};\n"
+        "const el = (tag, text) => Object.assign(document.createElement(tag), {textContent: text || ''});\n"
+        "const base = '/api'; const words = new Proxy({}, {get: (_, k) => String(k)});\n"
+        + body +
+        "\nconst card = new Node('article'); card.dataset.id = 'd1';\n"
+        f"showLinks(card, {json.dumps(pair)}, '/devices/d1');\n"
+        "const show = n => n.tag === 'div' && n.className === 'link-row' ? 'div:' + n.children[1].id.split('-')[1]\n"
+        "  : n.tag === 'details' ? 'details[' + n.children.map(show).join(',') + ']' : n.tag;\n"
+        "console.log(JSON.stringify(card.children[0].children.map(show)));\n", encoding="utf-8")
+    result = subprocess.run([shutil.which("node"), str(probe)], capture_output=True, text=True, timeout=60)
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout) == expected
+
+
 def test_a_configuration_error_does_not_ask_to_disconnect_the_device(account):
     service, client, device, checker = account
     server = service.deployment["servers"]["s1"]
